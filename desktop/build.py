@@ -26,8 +26,8 @@ def build(destination):
         assets.mkdir()
         info = dict(CFBundleExecutable=BIN, CFBundleIdentifier=IDENTIFIER,
                     CFBundleName=APP, CFBundleDisplayName=APP, CFBundlePackageType='APPL',
-                    CFBundleIconFile='AppIcon', CFBundleShortVersionString='1.2',
-                    CFBundleVersion='3', CFBundleDevelopmentRegion='zh_CN',
+                    CFBundleIconFile='AppIcon', CFBundleShortVersionString='1.2.1',
+                    CFBundleVersion='4', CFBundleDevelopmentRegion='zh_CN',
                     LSMinimumSystemVersion='13.0', NSHighResolutionCapable=True,
                     NSPrincipalClass='NSApplication', LSApplicationCategoryType='public.app-category.productivity')
         (contents / 'Info.plist').write_bytes(plistlib.dumps(info))

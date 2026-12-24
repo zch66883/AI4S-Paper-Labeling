@@ -50,12 +50,12 @@ private func projectRoot() -> URL? {
 }
 
 private enum Phase: String {
-    case ready = "待启动", running = "运行中", finishing = "收尾中", stopped = "已停止"
+    case ready = "待启动", running = "运行中", waiting = "等待网络", finishing = "收尾中", stopped = "已停止"
     case done = "已结束", quota = "额度用尽", error = "需检查", missing = "未连接"
     var tint: Color {
         switch self {
         case .ready, .running, .done: return Brand.accent
-        case .quota, .error, .finishing, .missing: return .orange
+        case .quota, .error, .finishing, .missing, .waiting: return .orange
         default: return .secondary
         }
     }
@@ -158,7 +158,7 @@ private struct Workspace: Decodable, Identifiable {
     }
     var summary: String {
         if !notice.isEmpty { return notice }
-        if active { return message }
+        if active || phase == .error { return message }
         if !connectionError.isEmpty { return connectionError }
         if fetching && current == nil { return "正在读取远端 data 目录…" }
         if let invalid = validation { return invalid }
@@ -192,9 +192,15 @@ private struct Workspace: Decodable, Identifiable {
             phase = closing ? .finishing : .running
             if closing {
                 message = "已停止领取，完成正在进行的块后停止。关闭窗口将中断任务。"
+            } else if state?.phase == "waiting" {
+                phase = .waiting
+                message = "GitHub 暂时无法连接，已暂停领取。最多等待 5 分钟，网络恢复后自动继续。"
             } else if let s = state, s.issued > 0 {
                 message = "本机 · \(info.workspace) 已领 \(s.issued) 块，完成 \(s.completed) 块" + (s.failed > 0 ? "，异常 \(s.failed) 块。" : "。") + "关闭窗口会中断任务。"
             } else { message = "正在向仓库领取任务…" }
+        } else if state?.phase == "finished" && state?.reason == "network_timeout" && selected == info.workspace {
+            phase = .error
+            message = "等待 GitHub 恢复超时，已停止。请刷新查看远端进度。"
         } else if !connected || selected != info.workspace {
             phase = connected ? .ready : .missing
             message = ""

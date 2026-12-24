@@ -47,6 +47,21 @@ scenario = r'''
         model.selected = "2026"
         try await waitFor {model.phase == .stopped && model.current?.done==1}
         print("PASS  运行时切换看板不改领取范围，停止后等待已领取任务完成")
+        let local = root.appendingPathComponent(".local")
+        let infoFile = local.appendingPathComponent("scheduler.json")
+        let stateFile = local.appendingPathComponent("run-state.json")
+        let oldInfo = try Data(contentsOf:infoFile), oldState = try Data(contentsOf:stateFile)
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let fakeInfo: [String:Any] = ["pid":pid,"device":"wait","workers":1,"workspace":"2026","retry":false]
+        let fakeState: [String:Any] = ["pid":pid,"phase":"waiting","issued":1,"completed":0,"failed":0,"reason":""]
+        try JSONSerialization.data(withJSONObject:fakeInfo).write(to:infoFile)
+        try JSONSerialization.data(withJSONObject:fakeState).write(to:stateFile)
+        model.refresh()
+        precondition(model.phase == .waiting && model.active && !model.canStart && model.summary.contains("5 分钟"))
+        try oldInfo.write(to:infoFile)
+        try oldState.write(to:stateFile)
+        try await waitFor { model.phase == .stopped }
+        print("PASS  等待网络期间显示五分钟提示，禁止重复启动")
         let config = root.appendingPathComponent(".git/config")
         try FileManager.default.moveItem(at: config, to: root.appendingPathComponent(".git/test-config"))
         model.discover()

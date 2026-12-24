@@ -16,23 +16,54 @@ MAIN = "refs/heads/main"
 INPUTS = ["config.json", "rules", "scripts"]
 TRANSIENT = (b"ssl_error_syscall", b"connection reset", b"early eof", b"unexpected disconnect",
              b"could not resolve host", b"failed to connect", b"operation timed out",
-             b"curl 18 ", b"curl 56 ", b"curl 92 ", b"error: 502", b"error: 503", b"error: 504")
+             b"curl 18 ", b"curl 56 ", b"curl 92 ", b"error: 502", b"error: 503", b"error: 504",
+             b"error: 408", b"error: 429", b"error: 500", b"could not resolve proxy",
+             b"network is unreachable", b"connection timed out", b"broken pipe", b"tls connection",
+             b"empty reply from server", b"remote end hung up unexpectedly", b"unexpected eof",
+             b"connection refused", b"recv failure", b"couldn't connect to server")
+RECOVERY_SECONDS = 300
 
 
-def git(*args, data=None, env=None, check=True):
+class NetworkError(RuntimeError):
+    """A retryable transport failure, distinct from permissions and repository errors."""
+
+
+class NetworkTimeout(RuntimeError):
+    pass
+
+
+def temporary(stderr):
+    text = stderr.lower()
+    if any(k in text for k in (b"authentication failed", b"permission denied", b"error: 401",
+                               b"error: 403", b"repository not found", b"certificate problem")):
+        return False
+    return any(k in text for k in TRANSIENT)
+
+
+def git(*args, data=None, env=None, check=True, until=None):
     e = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     if env:
         e.update(env)
     # cat-file can fetch missing blobs in a partial clone. Never replay a push here.
-    deadline = time.monotonic() + 150
+    reading = args[0] in ("fetch", "cat-file")
+    deadline = min(time.monotonic() + 150, until or float("inf"))
     for attempt in range(3):
-        p = subprocess.run(["git", *args], cwd=ROOT, env=e, input=data, capture_output=True,
-                           timeout=max(.1, deadline - time.monotonic()))
-        if not p.returncode or args[0] not in ("fetch", "cat-file") or attempt == 2:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise NetworkTimeout("等待 GitHub 恢复超时")
+        try:
+            p = subprocess.run(["git", *args], cwd=ROOT, env=e, input=data, capture_output=True,
+                               timeout=remaining)
+        except subprocess.TimeoutExpired as exc:
+            if reading:
+                raise NetworkError("GitHub 读取超时") from exc
+            raise
+        if not p.returncode or not reading or not temporary(p.stderr):
             break
-        error = p.stderr.lower()
         delay = 1 + attempt
-        if time.monotonic() + delay >= deadline or not any(msg in error for msg in TRANSIENT):
+        if attempt == 2 or time.monotonic() + delay >= deadline:
+            if check:
+                raise NetworkError("GitHub 暂时无法连接")
             break
         time.sleep(delay)
     if check and p.returncode:
@@ -71,8 +102,11 @@ class Remote:
                             GIT_CONFIG_VALUE_1="true", GIT_CONFIG_KEY_2="remote.origin.partialclonefilter",
                             GIT_CONFIG_VALUE_2="blob:none")
         self.last_sent = 0.
+        self.deadline = None
 
     def git(self, *args, env=None, **kw):
+        if args[0] in ("fetch", "cat-file", "push"):
+            kw["until"] = self.deadline
         return git(*args, env={**self.env, **(env or {})}, **kw)
 
     def __enter__(self):
@@ -125,6 +159,39 @@ class Remote:
 
 class Repo(Remote):
     min_gap = 11
+    on_wait = None  # Only the scheduler opts in. Dashboard refreshes stay short.
+    cancel_wait = None
+
+    def recover(self, operation):
+        """Retry one coordinator operation with a single deadline, never a model call."""
+        waiting = False
+        if self.on_wait:
+            self.deadline = time.monotonic() + RECOVERY_SECONDS
+        delay = 3
+        try:
+            while True:
+                try:
+                    result = operation()
+                except NetworkError:
+                    if not self.on_wait or (self.cancel_wait and self.cancel_wait()):
+                        raise
+                    if not waiting:
+                        waiting = True
+                        self.on_wait(True)
+                    wake = min(self.deadline, time.monotonic() + delay)
+                    while time.monotonic() < wake:
+                        if self.cancel_wait and self.cancel_wait():
+                            raise
+                        time.sleep(min(.2, max(0, wake - time.monotonic())))
+                    if time.monotonic() >= self.deadline:
+                        raise NetworkTimeout("GitHub 持续无法连接，已停止调度") from None
+                    delay = min(20, delay * 2)
+                else:
+                    if waiting:
+                        self.on_wait(False)
+                    return result
+        finally:
+            self.deadline = None
 
     def __init__(self, name):
         super().__init__()
@@ -194,34 +261,58 @@ class Repo(Remote):
                        env=author).stdout.decode().strip()
 
     def change(self, title, edit, cancelled=None, urgent=None):
-        """Regenerate a lost race from scratch. Never merge stale task decisions."""
-        for attempt in range(10):
-            # Local coordinators batch claims and stagger pushes independently.
-            delay = self.last_sent + self.min_gap - time.monotonic()
-            while delay > 0 and not (urgent and urgent()):
-                time.sleep(min(.25, delay))
-                delay = self.last_sent + self.min_gap - time.monotonic()
-            base, s = self.snapshot()
-            now = int(time.time())
-            files, result = edit(s, now)
-            if not files:
-                return result
-            s["updated"] = now
-            files.update(board(s, self.read(base, "README.md"), self.summaries(base, self.name)))
-            commit = self.commit(base, files, title)
-            if cancelled and cancelled():
-                continue  # Recheck stop or abort before pushing the prepared change.
-            self.last_sent = time.monotonic()
-            try:
-                p = self.git("push", "--quiet", "origin", f"{commit}:{MAIN}", check=False)
-                if p.returncode == 0:
+        """Keep an unconfirmed push until its exact commit has been checked."""
+        uncertain = None
+        sent = {}
+        conflicts = 0
+
+        def transact():
+            nonlocal uncertain, conflicts
+            while conflicts < 10:
+                delay = 0 if uncertain else self.last_sent + self.min_gap - time.monotonic()
+                while delay > 0 and not (urgent and urgent()):
+                    time.sleep(min(.25, delay))
+                    delay = self.last_sent + self.min_gap - time.monotonic()
+                # Rebuild from the live ledger after every interruption or conflict.
+                base, s = self.snapshot()
+                # A delayed first push may have won while the client was offline.
+                for prior, prior_result in sent.items():
+                    known = self.git("merge-base", "--is-ancestor", prior, base, check=False)
+                    require(known.returncode in (0, 1), "无法确认上次提交，已停止重复提交")
+                    if known.returncode == 0:
+                        return prior_result
+                if uncertain is not None:
+                    parent, retryable = uncertain
+                    uncertain = None
+                    if base == parent:
+                        if not retryable:
+                            raise RuntimeError("main 未接受提交，请检查写权限或分支保护")
+                        raise NetworkError("提交未到达 GitHub")
+                    conflicts += 1
+                    time.sleep(random.uniform(.3, min(8, 2 + conflicts)))
+                    continue
+                now = int(time.time())
+                expires = min((t["until"] for t in s["tasks"].values()
+                               if t["status"] == "running" and t["until"] > now), default=float("inf"))
+                files, result = edit(s, now)
+                if not files:
                     return result
-            except subprocess.TimeoutExpired:
-                pass
-            # A connection can drop *after* acceptance. Do not submit two claims.
-            tip = self.fetch()
-            if self.git("merge-base", "--is-ancestor", commit, tip, check=False).returncode == 0:
-                return result
-            require(tip != base, "main 未接受提交，请检查写权限或分支保护")
-            time.sleep(random.uniform(0.3, min(8, 1 + attempt)))
-        raise RuntimeError("多次提交冲突，停止本机本次调度")
+                s["updated"] = now
+                files.update(board(s, self.read(base, "README.md"), self.summaries(base, self.name)))
+                commit = self.commit(base, files, title)
+                # A slow lazy download must not extend a lease past its expiry.
+                if time.time() >= expires or (cancelled and cancelled()):
+                    continue
+                self.last_sent = time.monotonic()
+                try:
+                    p = self.git("push", "--quiet", "origin", f"{commit}:{MAIN}", check=False)
+                    if p.returncode == 0:
+                        return result
+                    retryable = temporary(p.stderr)
+                except (subprocess.TimeoutExpired, NetworkError):
+                    retryable = True
+                sent[commit] = result
+                uncertain = (base, retryable)
+            raise RuntimeError("多次提交冲突，停止本机本次调度")
+
+        return self.recover(transact)

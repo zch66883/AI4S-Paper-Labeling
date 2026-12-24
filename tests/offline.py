@@ -32,6 +32,10 @@ test=(local/"mode").read_text() if (local/"mode").exists() else ""
 ticket=json.loads((out.parent/"ticket.json").read_bytes())
 attempt=2 if len(rows[0])==3 else 1
 (local/("started-"+str(os.getpid()))).write_text(ticket["batch"])
+if test=="login" or (test=="disconnect" and ticket["batch"]=="001"):
+    reason="unauthorized" if test=="login" else "stream disconnected before completion"
+    print(json.dumps(dict(type="turn.failed",error=dict(message=reason))))
+    sys.exit(1)
 if test=="quota" and ticket["batch"]=="001":
     time.sleep(.5)
     print(json.dumps(dict(type="turn.failed",error=dict(message="usage_limit_reached"))))

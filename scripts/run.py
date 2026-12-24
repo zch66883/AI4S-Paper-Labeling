@@ -17,7 +17,7 @@ from pathlib import Path
 from claim import finish, owned, reserve, heartbeat, HEARTBEAT
 from common import CONFIG, ROOT, YEAR, dump, manifest, require, save, state_path
 from monitor import inspect, render
-from sync import Repo
+from sync import NetworkError, NetworkTimeout, Repo
 from validate import annotate, inputs
 
 LOCAL = ROOT / ".local"
@@ -142,9 +142,21 @@ def run_cli(exe, prompt, folder, attempt, abort, report):
                      "reasoning_output_tokens") and type(v) is int and v >= 0:
                 report["usage"][k] = report["usage"].get(k, 0) + v
     if proc.returncode or len(completed) != 1 or any(x.get("type") == "turn.failed" for x in events):
-        if quota_error(events, stderr.read_text(errors="replace")):
+        diagnostic = stderr.read_text(errors="replace")
+        if quota_error(events, diagnostic):
             abort.set("quota_exhausted")
-        raise SessionError(abort() or f"会话未正常完成，退出码 {proc.returncode}")
+        if abort():
+            raise SessionError(abort())
+        failures = [e for e in events if e.get("type") in ("error", "turn.failed")]
+        message = (json.dumps(failures, ensure_ascii=False) + " " + diagnostic).lower()
+        if any(k in message for k in ("not logged in", "unauthorized", "authentication failed",
+                                      "invalid_api_key", "invalid api key", "please run codex login",
+                                      "token_expired", "refresh_token_reused", "model_not_found",
+                                      "unsupported model", "unknown option", "unexpected argument",
+                                      "未登录", "登录已过期")):
+            raise SessionError("请检查模型登录或配置")
+        # One interrupted session does not invalidate other workers' claims.
+        raise ValueError(f"会话未正常完成，退出码 {proc.returncode}")
     if any(x.get("item", {}).get("type") in
            ("command_execution", "mcp_tool_call", "file_change", "web_search", "collab_tool_call")
            for x in events):
@@ -156,7 +168,7 @@ def run_cli(exe, prompt, folder, attempt, abort, report):
     return answer
 
 
-def session(exe, ticket, repo, base, abort):
+def session(exe, ticket, repo, raw, abort):
     start = time.monotonic()
     rep = dict(ticket=ticket, usage={}, calls=0)
     try:
@@ -166,7 +178,8 @@ def session(exe, ticket, repo, base, abort):
         folder.mkdir(parents=True, exist_ok=False, mode=0o700)
         save(folder / "ticket.json", dump(dict(workspace=repo.name, **ticket)))
         b = ticket["batch"]
-        rows = inputs(b, repo.m, repo.load_batch(base, b))
+        require(raw is not None, "领取已失效")
+        rows = inputs(b, repo.m, raw)
         rep["ids"] = [i for i, _ in rows]
 
         def call(prompt):
@@ -203,8 +216,36 @@ def schedule(repo, args, exe):
             pid=os.getpid(), workspace=repo.name, phase=phase, issued=issued,
             completed=completed, failed=failed, reason=reason)))
 
-    def execute(t, base):
-        report = session(exe, t, repo, base, abort)
+    next_beat = time.monotonic() + HEARTBEAT
+
+    def network_state(waiting):
+        nonlocal next_beat
+        if waiting:
+            print("GitHub 连接中断，暂停领取，最多等待 5 分钟。", flush=True)
+            update("waiting")
+        else:
+            print("GitHub 连接已恢复，继续调度。", flush=True)
+            next_beat = 0  # Renew outstanding valid claims before the next refill.
+            update("draining" if blocked() else "running")
+
+    repo.on_wait = network_state
+    repo.cancel_wait = lambda: bool(abort()) or (stop.exists() and not pending and not unconfirmed)
+
+    def download(tickets):
+        # The coordinator alone performs network operations. After reconnecting,
+        # reload the ledger before downloading any inputs or starting a model.
+        base, current = repo.snapshot()
+        blocks = {}
+        for t in tickets:
+            b = t["batch"]
+            cur = current["tasks"][b]
+            if owned(t, cur) and cur["until"] > time.time() and not abort():
+                blocks[b] = repo.load_batch(base, b)
+        return [blocks.get(t["batch"]) if current["tasks"][t["batch"]].get("until", 0) > time.time()
+                else None for t in tickets]
+
+    def execute(t, raw):
+        report = session(exe, t, repo, raw, abort)
         if report.get("error") and not report.get("batch_only"):
             halt.set()
         return report
@@ -212,19 +253,18 @@ def schedule(repo, args, exe):
     update("running")
     eligible = {}
     replacement = None
-    if args.replace_block is not None and not blocked():
-        _, state = repo.snapshot()
-        previous = state["tasks"].get(args.replace_block)
-        require(previous and previous["status"] == "done", "请指定一个已完成块的编号")
-        replacement = (args.replace_block, previous["claim"])
-    if args.retry_errors and not blocked():
-        heartbeat(repo)
-        _, state = repo.snapshot()
-        eligible = {b: t["claim"] for b,t in state["tasks"].items() if t["status"] == "error"}
-
-    next_beat = time.monotonic() + HEARTBEAT
     with jobs.ThreadPoolExecutor(max_workers=args.workers) as pool:
         try:
+            if args.replace_block is not None and not blocked():
+                _, state = repo.recover(repo.snapshot)
+                previous = state["tasks"].get(args.replace_block)
+                require(previous and previous["status"] == "done", "请指定一个已完成块的编号")
+                replacement = (args.replace_block, previous["claim"])
+            if args.retry_errors and not blocked():
+                heartbeat(repo)
+                _, state = repo.recover(repo.snapshot)
+                eligible = {b: t["claim"] for b,t in state["tasks"].items() if t["status"] == "error"}
+
             while True:
                 if pending and time.monotonic() >= next_beat and not abort():
                     heartbeat(repo, list(pending.values()))
@@ -239,15 +279,11 @@ def schedule(repo, args, exe):
                         exhausted = True
                     else:
                         unconfirmed = tickets
-                        base, current = repo.snapshot()
-                        for t in tickets:
-                            b = t["batch"]
-                            cur = current["tasks"][b]
-                            require(owned(t, cur) and cur["until"] > time.time(), f"{b} 领取已失效")
-                        for t in tickets:
+                        blocks = repo.recover(lambda: download(tickets))
+                        for t, raw in zip(tickets, blocks):
                             b = t["batch"]
                             print(f"{repo.name}/{b}  已领取 {t['count']} 篇", flush=True)
-                            pending[pool.submit(execute, t, base)] = t
+                            pending[pool.submit(execute, t, raw)] = t
                             issued += 1
                         unconfirmed = []
                         update("running")
@@ -269,12 +305,19 @@ def schedule(repo, args, exe):
                         completed += 1
                     else:
                         failed += 1
-                        if status != "error" or not report.get("batch_only"):
+                        if report.get("error") and not report.get("batch_only"):
                             halt.set()
                             reason = "error"
                 settled = {r["ticket"]["claim"] for r in reports}
                 pending = {f:t for f,t in pending.items() if t["claim"] not in settled}
                 update("draining" if blocked() else "running")
+        except (NetworkTimeout, NetworkError) as exc:
+            # No second wait or late replay after the recovery window. The
+            # remote sweep will expire any unresolved leases.
+            if not abort() and not (stop.exists() and not pending and not unconfirmed):
+                abort.set("network_timeout")
+                print(str(exc), flush=True)
+            failed += len(pending)
         except BaseException:
             abort.set("sync_error")
             # Try to release confirmed claims. On a broken network, lease expiry
