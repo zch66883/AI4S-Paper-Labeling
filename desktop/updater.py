@@ -48,7 +48,7 @@ def request(url, limit=1024*1024):
                            "--max-filesize", str(limit), "--user-agent", "AI4S-Paper-Labeling", url],
                           capture_output=True, timeout=90)
     require(proc.returncode == 0 and 0 < len(proc.stdout) <= limit,
-            "暂时无法从 GitHub 读取更新。请检查网络，稍后再试。")
+            "无法读取 GitHub 更新，请检查网络后重试。")
     return proc.stdout
 
 
@@ -59,10 +59,10 @@ def git(root, *args, timeout=30):
                           stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     require(proc.returncode == 0, {
         "fetch": "未能下载项目更新，请检查 GitHub 连接和仓库权限。",
-        "merge-base": "本地提交与发布仓库有分歧，已停止更新。请先处理本地提交。",
-        "merge": "项目无法快进更新。请检查文件冲突和目录权限。",
+        "merge-base": "本地与远端提交有分歧，请先合并。",
+        "merge": "项目更新失败，请检查文件冲突和目录权限。",
         "symbolic-ref": "请先将项目切换到 main 分支。"
-    }.get(args[0], "无法读取项目，请确认选择了完整的 Git 项目目录。"))
+    }.get(args[0], "无法读取项目，请选择 Git 仓库根目录。"))
     return os.fsdecode(proc.stdout) if "-z" in args else proc.stdout.decode().strip()
 
 
@@ -77,7 +77,7 @@ def clean(root):
     repository(root)
     require(git(root, "symbolic-ref", "--short", "HEAD") == "main", "请先切换到 main 分支。")
     require(not git(root, "status", "--porcelain", "--untracked-files=no"),
-            "项目有未提交的修改。请先保存或处理这些修改，再重新检查更新。")
+            "项目有未提交的修改，请先提交或暂存到 Git stash。")
     gitdir = Path(git(root, "rev-parse", "--absolute-git-dir"))
     require(not any((gitdir/p).exists() for p in ("MERGE_HEAD","CHERRY_PICK_HEAD","rebase-merge","rebase-apply")),
             "项目正在合并或变基，请完成后重试。")
@@ -91,12 +91,12 @@ def check_new_paths(root, head, tip):
         if not name:
             continue
         path = root/name
-        require(not os.path.lexists(path), f"本机已有同名文件或目录 {name}，请先处理后再更新。")
+        require(not os.path.lexists(path), f"{name} 已存在，请移走或重命名后重试。")
         for folder in path.parents:
             if folder == root:
                 break
             require(not folder.is_symlink() and (not folder.exists() or folder.is_dir()),
-                    f"本机路径 {folder.relative_to(root)} 与新文件冲突，已停止更新。")
+                    f"{folder.relative_to(root)} 与新文件冲突。")
 
 
 def components(root, rev):
@@ -125,7 +125,7 @@ def check(root, app):
             "暂时没有可用的正式版。")
     latest = tag[1:]
     newer = version(latest) > version(current)
-    require(version(latest) >= version(current), "本机版本高于 GitHub 当前正式版，无需降级。")
+    require(version(latest) >= version(current), "本机版本高于 GitHub 正式版。")
     items = [x for x in release["assets"] if x["name"] == ASSET and x["state"] == "uploaded"]
     require(len(items)==1, "正式版安装包尚未发布完整。")
     digest = items[0].get("digest") or ""
@@ -150,7 +150,7 @@ def exclusive(root):
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
-            raise UpdateError("本机正在标注或更新，请等任务结束后重试。") from None
+            raise UpdateError("本机正在标注或更新，请稍后重试。") from None
         yield
 
 
@@ -187,7 +187,7 @@ def swap(a,b):
     rename.argtypes = [ctypes.c_char_p,ctypes.c_char_p,ctypes.c_uint]
     rename.restype = ctypes.c_int
     if rename(os.fsencode(a),os.fsencode(b),2):
-        raise UpdateError("无法替换应用，请将应用移至本机可写的文件夹后重试。")
+        raise UpdateError("请将应用移到可写的文件夹后重试。")
 
 
 def install(root, app, ticket):
@@ -201,7 +201,7 @@ def install(root, app, ticket):
                 "refs/heads/main:refs/remotes/origin/main", timeout=180)
             tip = git(root, "rev-parse", "refs/remotes/origin/main")
             git(root, "merge-base", "--is-ancestor", head, tip)
-            require(components(root,tip)==plan["files"], "检查后项目已变更，请重新检查更新。")
+            require(components(root,tip)==plan["files"], "项目已变化，请重新检查更新。")
             check_new_paths(root,head,tip)
         else:
             tip = head
@@ -247,6 +247,6 @@ if __name__=="__main__":
     except UpdateError as exc:
         sys.exit(str(exc))
     except subprocess.TimeoutExpired:
-        sys.exit("检查或下载更新超时，请检查网络后重试。")
+        sys.exit("连接超时，请检查网络后重试。")
     except (OSError,ValueError,TypeError,KeyError,AttributeError,zipfile.BadZipFile,plistlib.InvalidFileException):
         sys.exit("更新未完成，请检查项目、安装包和目录权限。")

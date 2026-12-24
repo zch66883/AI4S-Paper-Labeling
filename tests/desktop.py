@@ -23,6 +23,20 @@ scenario = r'''
         try await waitFor { model.connected }
         precondition(model.workspaces.count==2 && model.current?.name=="2026")
         precondition(model.current?.count==2000)
+        precondition(model.summary.isEmpty)
+        model.workers = "0"
+        precondition(!model.canStart && model.summary.contains("并行数"))
+        model.workers = "4"
+        model.continuous = false
+        model.batches = "2"
+        precondition(model.summary.contains("篇") && model.canStart)
+        model.batches = "5"
+        precondition(!model.canStart && model.summary.contains("最多可选 4 块"))
+        model.continuous = true
+        model.retry = true
+        precondition(model.summary.contains("重试"))
+        model.retry = false
+        print("PASS  待启动、输入校验、指定块数上限和异常块提示")
         let update = UpdatePlan(current:"1.2.1",latest:"1.3.0",ticket:"test",notes:"新功能",app:true,project:true)
         model.presentUpdate(update)
         precondition(model.updateDialog?.plan?.ticket=="test" && model.updateDialog!.text.contains("新功能"))
@@ -57,7 +71,7 @@ scenario = r'''
         precondition(model.current?.completed == 1 && model.message.contains("2026"))
         model.act(start:false)
         try await waitFor {model.phase == .finishing}
-        precondition(model.message.contains("完成正在进行的块后停止"))
+        precondition(model.message.contains("完成已领取的块后停止"))
         model.selected = "2026"
         try await waitFor {model.phase == .stopped && model.current?.done==1}
         print("PASS  运行时切换看板不改领取范围，停止后等待已领取任务完成")
