@@ -14,14 +14,27 @@ from monitor import board, inspect
 
 MAIN = "refs/heads/main"
 INPUTS = ["config.json", "rules", "scripts"]
+TRANSIENT = (b"ssl_error_syscall", b"connection reset", b"early eof", b"unexpected disconnect",
+             b"could not resolve host", b"failed to connect", b"operation timed out",
+             b"curl 18 ", b"curl 56 ", b"curl 92 ", b"error: 502", b"error: 503", b"error: 504")
 
 
 def git(*args, data=None, env=None, check=True):
     e = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     if env:
         e.update(env)
-    p = subprocess.run(["git", *args], cwd=ROOT, env=e, input=data, capture_output=True,
-                       timeout=150)
+    # cat-file can fetch missing blobs in a partial clone. Never replay a push here.
+    deadline = time.monotonic() + 150
+    for attempt in range(3):
+        p = subprocess.run(["git", *args], cwd=ROOT, env=e, input=data, capture_output=True,
+                           timeout=max(.1, deadline - time.monotonic()))
+        if not p.returncode or args[0] not in ("fetch", "cat-file") or attempt == 2:
+            break
+        error = p.stderr.lower()
+        delay = 1 + attempt
+        if time.monotonic() + delay >= deadline or not any(msg in error for msg in TRANSIENT):
+            break
+        time.sleep(delay)
     if check and p.returncode:
         # Do not print URLs with embedded credentials or raw hook output.
         raise RuntimeError(f"git {args[0]} 失败 ({p.returncode})，请检查网络、仓库和权限")

@@ -131,6 +131,21 @@ def partial(origin, local):
     invoke(local,"git","sparse-checkout","set","--no-cone","/*","!/*/","/rules/","/scripts/")
 
 
+def test_read_retry():
+    from unittest.mock import patch
+    sys.path.insert(0, str(ROOT/"scripts"))
+    from sync import git
+    lost = subprocess.CompletedProcess([], 128, b"", b"LibreSSL SSL_connect: SSL_ERROR_SYSCALL")
+    denied = subprocess.CompletedProcess([], 128, b"", b"Authentication failed")
+    ok = subprocess.CompletedProcess([], 0, b"ok", b"")
+    for cmd, replies in [("cat-file", [lost, ok]), ("fetch", [lost, lost, ok]),
+                         ("fetch", [lost]*3), ("fetch", [denied]), ("push", [lost])]:
+        with patch("sync.subprocess.run", side_effect=replies) as run, patch("sync.time.sleep"):
+            assert git(cmd, check=False) is replies[-1]
+            assert run.call_count == len(replies)
+    print("PASS  临时网络故障只重试读取，写入与认证失败不重复执行", flush=True)
+
+
 def test_lab_labels():
     sys.path.insert(0, str(ROOT/"scripts"))
     from validate import partition
@@ -384,6 +399,7 @@ with Repo("2026") as repo:
 if __name__=="__main__":
     if not __debug__:
         raise RuntimeError("请勿使用 python -O 运行测试")
+    test_read_retry()
     test_lab_labels()
     test_jsonl()
     with tempfile.TemporaryDirectory() as tmp:
