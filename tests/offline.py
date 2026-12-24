@@ -188,6 +188,22 @@ def test_article_types():
     print("PASS  六类单选、排除与无主题区分、类型置首、领域综述并存、类型异常补标",flush=True)
 
 
+def test_dynamic_labels():
+    sys.path.insert(0, str(ROOT/"scripts"))
+    from common import dump
+    from validate import make_input, validate
+    rows = [(1, {"id": 1, "title": "医学影像"})]
+    for errors in (None, {1: "缺失"}):
+        prompt = make_input(rows, errors).decode()
+        assert prompt.count("### 3．自主抽取动态标签") == 1
+        assert "能够概括多篇同类论文" in prompt and "无须逐项覆盖" in prompt
+        assert "1–2 个" in prompt and "必要时可增加至3个" in prompt
+        assert "通常为2-4个" not in prompt
+    legacy = ["三维医学图像分割", "低秩适配", "几何约束", "二维到三维迁移"]
+    validate(dump(dict(id=1, fixed=["研究论文"], dynamic=legacy)), [1])
+    print("PASS  首标和补标采用同一研究方向提示词，兼容已有的四标签结果", flush=True)
+
+
 def test_lab_labels():
     sys.path.insert(0, str(ROOT/"scripts"))
     from validate import partition
@@ -443,6 +459,7 @@ if __name__=="__main__":
         raise RuntimeError("请勿使用 python -O 运行测试")
     test_read_retry()
     test_article_types()
+    test_dynamic_labels()
     test_lab_labels()
     test_jsonl()
     with tempfile.TemporaryDirectory() as tmp:
