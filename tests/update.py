@@ -151,6 +151,8 @@ def test(wd, zip_path):
 
 
 if __name__=="__main__":
+    if subprocess.call([sys.executable, "-B", str(ROOT / "tests/docs.py")]):
+        sys.exit("请先修正文档，再验证发布包。")
     with tempfile.TemporaryDirectory() as tmp:
         wd=Path(tmp).resolve()
         if len(sys.argv)==2:
