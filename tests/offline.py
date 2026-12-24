@@ -52,7 +52,7 @@ if test=="repeat":
 records=[]
 for i, *_ in reversed(rows):
     term = "复核" if test=="revised" else "研究"
-    records.append(json.dumps(dict(index=i,fixed=["AI","机器学习"],dynamic=[term+str(i)]),ensure_ascii=False))
+    records.append(json.dumps(dict(index=i,fixed=["研究论文","AI","机器学习"],dynamic=[term+str(i)]),ensure_ascii=False))
 out.write_text("解释不参与解析\n"+"\n".join(records)+"\n", encoding="utf-8")
 print(json.dumps(dict(type="turn.completed",usage=dict(input_tokens=2,output_tokens=1))))
 '''
@@ -146,12 +146,50 @@ def test_read_retry():
     print("PASS  临时网络故障只重试读取，写入与认证失败不重复执行", flush=True)
 
 
+def test_article_types():
+    sys.path.insert(0, str(ROOT/"scripts"))
+    from common import dump
+    from validate import ARTICLE_TYPES, annotate, encode, partition, validate
+    names = ["研究论文","综述","数据资源","研究方案","观点评论","其他学术文献"]
+    assert ARTICLE_TYPES == set(names)
+    def line(i, labels, dynamic=None):
+        return dump(dict(index=i, fixed=labels, dynamic=dynamic or []))
+    for label in names:
+        assert not partition(line(1, [label]), [1])[1]
+    for labels in [[], ["AI"], ["Review"], ["文献综述"], ["综述","研究论文"],
+                   ["综述","综述"], ["综述","排除"], ["综述","机器学习"]]:
+        assert partition(line(1, labels), [1])[1]
+    assert partition(line(1, ["排除"], ["研究"]), [1])[1]
+    assert partition(line(1, ["综述"], ["综述"]), [1])[1]
+    rows = [(i, {"id":i, "title":str(i)}) for i in range(1,6)]
+    calls = []
+    def model(prompt):
+        assert all(name.encode() in prompt for name in names)
+        calls.append([json.loads(l)[0] for l in prompt.splitlines() if l.startswith(b"[")])
+        if len(calls) == 1:
+            return (line(1, ["AI4S","自主实验室","领域综述","综述"]) + line(2, ["排除"])
+                    + line(3, ["观点评论"]) + line(4, []) + line(5, ["综述","研究论文"]))
+        return line(4, ["数据资源"]) + line(5, ["研究方案"])
+    items = annotate(rows, model)
+    assert calls == [[1,2,3,4,5],[4,5]]
+    assert [i["fixed"] for i in items] == [
+        ["综述","AI4S","自主实验室","领域综述"], [], ["观点评论"], ["数据资源"], ["研究方案"]]
+    validate(encode(items), [1,2,3,4,5])
+    for labels in [["排除"], ["AI","综述"], ["AI"], ["观点评论","综述"]]:
+        try:
+            validate(dump(dict(id=1, fixed=labels, dynamic=[])), [1])
+        except ValueError:
+            continue
+        raise AssertionError(labels)
+    print("PASS  六类单选、排除与无主题区分、类型置首、领域综述并存、类型异常补标",flush=True)
+
+
 def test_lab_labels():
     sys.path.insert(0, str(ROOT/"scripts"))
     from validate import partition
     from common import dump
     def accepted(*labels):
-        line = dump(dict(index=1, fixed=list(labels), dynamic=[]))
+        line = dump(dict(index=1, fixed=["研究论文", *labels], dynamic=[]))
         good, _ = partition(line, [1])
         return 1 in good
     assert accepted("AI4S", "科学智能体", "科研任务规划")
@@ -188,15 +226,15 @@ def test_jsonl():
                     assert isinstance(entry[2], str) and entry[2]
             indexes=[entry[0] for entry in entries]
             attempts.append(indexes)
-            good={i:dump(dict(index=i,fixed=["AI"],dynamic=[str(i)])) for i in indexes}
+            good={i:dump(dict(index=i,fixed=["研究论文","AI"],dynamic=[str(i)])) for i in indexes}
             if len(attempts)==1:
                 for i in range(1,n+1):
                     k = [471,7,87,121,333,20,29,44,131,250,498][i-1]
-                    if i==1: good[k]=dump(dict(index=k,fixed=["工程设计"],dynamic=[]))
+                    if i==1: good[k]=dump(dict(index=k,fixed=["研究论文","工程设计"],dynamic=[]))
                     elif i==2: good[k]+=good[k]
                     elif i==3: good[k]=b"{broken json\n"
-                    elif i==4: good[k]=dump(dict(index=k,fixed=["unknown"],dynamic=[]))
-                    elif i==5: good[k]=dump(dict(index=k,fixed=["AI","AI"],dynamic=[]))
+                    elif i==4: good[k]=dump(dict(index=k,fixed=["研究论文","unknown"],dynamic=[]))
+                    elif i==5: good[k]=dump(dict(index=k,fixed=["研究论文","AI","AI"],dynamic=[]))
                     else: del good[k]
             elif bad_again:
                 del good[471]
@@ -213,7 +251,7 @@ def test_jsonl():
     for n in (0,1,10,11):
         run(n)
     run(1,True)
-    check(dict(id="x",fixed=["AI4S"],dynamic=[]),"id","x")
+    check(dict(id="x",fixed=["研究论文","AI4S"],dynamic=[]),"id","x")
     print("PASS  首标和补标保留全部字段、缺失和重复 ID、错行、乱序、0/1/10/11 篇边界",flush=True)
 
 
@@ -293,7 +331,7 @@ def test(wd):
     assert read()["totals"]["error"]["batches"]==2
     assert read()["totals"]["done"]["papers"]==4500
     rows=[json.loads(x) for x in show("results/2026/009.jsonl").splitlines()]
-    assert rows[0]==dict(id=4000,fixed=["AI","机器学习"],dynamic=["研究1"])
+    assert rows[0]==dict(id=4000,fixed=["研究论文","AI","机器学习"],dynamic=["研究1"])
     assert rows[-1]["id"]==4499
     app(a,"start")
     assert done(a)["issued"]==0
@@ -400,6 +438,7 @@ if __name__=="__main__":
     if not __debug__:
         raise RuntimeError("请勿使用 python -O 运行测试")
     test_read_retry()
+    test_article_types()
     test_lab_labels()
     test_jsonl()
     with tempfile.TemporaryDirectory() as tmp:

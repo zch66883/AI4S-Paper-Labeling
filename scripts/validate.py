@@ -1,11 +1,13 @@
 """Position-based model JSONL and three-field output, scoped to one block."""
 import argparse
 import json
+import re
 from pathlib import Path
 from common import ROOT, YEAR, RULE, PROMPT, dump, manifest, records, require
 
 REPAIR_LIMIT = 10
 REPAIR = ROOT / "rules" / "补标提示词.md"
+EXCLUDE = "排除"
 
 
 def vocabulary():
@@ -13,7 +15,8 @@ def vocabulary():
     # F4 is also listed under F6. Its flat label requires AI4S on either path.
     shared = {("自主实验室", "科学智能体")}
     parent = "AI"
-    for line in RULE.read_text(encoding="utf-8").split("## 论文标注规则", 1)[0].splitlines():
+    topics, rules = RULE.read_text(encoding="utf-8").split("## 论文标注规则", 1)
+    for line in topics.splitlines():
         if line.startswith("### "):
             code, parent = line.split()[1:]
             require(parent not in v, "词表重复或空项")
@@ -27,10 +30,15 @@ def vocabulary():
                 require(term and term not in v, "词表重复或空项")
                 v[term] = parent
     require(not shared and len(v) == 337, "v1.6 固定词或共享标签不符")
-    return v
+    # Use the same six names as the instructions sent to both model calls.
+    first_step = rules.split("### 1．", 1)[1].split("### 2．", 1)[0]
+    types = re.findall(r"^- \*\*([^*\n]+)\*\*", first_step, re.MULTILINE)
+    require(len(types) == len(set(types)) == 6 and EXCLUDE not in types and not set(types).intersection(v),
+            "文献类型应为六个互不重复、独立于主题的名称")
+    return v, frozenset(types)
 
 
-VOCAB = vocabulary()
+VOCAB, ARTICLE_TYPES = vocabulary()
 
 
 def inputs(batch, m, raw=None):
@@ -62,9 +70,20 @@ def check(item, key, expected):
             isinstance(t, str) and t and t == t.strip() and t not in ("-", "[]")
             and not any(c in t for c in "|、\r\n") for t in values), "标签格式错误")
         require(len(values) == len(set(values)), "同列标签重复")
-    for term in item["fixed"]:
-        require(term in VOCAB, "含表外固定标签")
-        require(not VOCAB[term] or VOCAB[term] in item["fixed"], f"缺少父标签 {VOCAB[term]}")
+    fixed = item["fixed"]
+    # An omitted type must never become an accidental exclusion. Only the final
+    # file uses two empty arrays, after the model explicitly selected 排除.
+    if (key == "index" and fixed == [EXCLUDE]) or (key == "id" and not fixed):
+        require(not item["dynamic"], "排除项的 dynamic 必须为空")
+    else:
+        require(len(ARTICLE_TYPES.intersection(fixed)) == 1, "fixed 须含且仅含一个词表中的文献类型")
+        require(key == "index" or fixed[0] in ARTICLE_TYPES, "文献类型须在 fixed 首位")
+        require(ARTICLE_TYPES.isdisjoint(item["dynamic"]), "文献类型只能写入 fixed")
+        for term in fixed:
+            if term in ARTICLE_TYPES:
+                continue
+            require(term in VOCAB, "含表外固定标签")
+            require(not VOCAB[term] or VOCAB[term] in fixed, f"缺少父标签 {VOCAB[term]}")
     dump(item)  # Reject unencodable strings before considering this position valid.
 
 
@@ -102,8 +121,12 @@ def annotate(rows, call):
         fixed, remaining = partition(call(make_input(rows, errors)), errors)
         require(not remaining, f"补标后仍有 {len(remaining)} 篇异常，整块失败")
         good.update(fixed)
-    return [dict(id=paper_id, fixed=good[i]["fixed"], dynamic=good[i]["dynamic"])
-            for i, (paper_id, _) in enumerate(rows, 1)]
+    results = []
+    for i, (paper_id, _) in enumerate(rows, 1):
+        fixed = good[i]["fixed"]
+        labels = [] if fixed == [EXCLUDE] else sorted(fixed, key=lambda t: t not in ARTICLE_TYPES)
+        results.append(dict(id=paper_id, fixed=labels, dynamic=good[i]["dynamic"]))
+    return results
 
 
 def encode(items):
