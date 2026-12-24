@@ -1,5 +1,8 @@
 """Build a local, self-contained user interface. Does not contact a remote."""
+import json
 import plistlib
+import shutil
+import zipfile
 import subprocess
 import tempfile
 from pathlib import Path
@@ -9,6 +12,7 @@ ROOT = DESKTOP.parent
 APP = 'AI4S 论文标注'
 IDENTIFIER = 'org.ai4s.paperlabeling.local'
 BIN = 'PaperLabeler'
+VERSION = json.loads((DESKTOP / 'version.json').read_bytes())
 
 
 def run(*cmd):
@@ -24,10 +28,11 @@ def build(destination):
         assets = contents / 'Resources'
         mac.mkdir(parents=True)
         assets.mkdir()
+        shutil.copyfile(DESKTOP / 'updater.py', assets / 'updater.py')
         info = dict(CFBundleExecutable=BIN, CFBundleIdentifier=IDENTIFIER,
                     CFBundleName=APP, CFBundleDisplayName=APP, CFBundlePackageType='APPL',
-                    CFBundleIconFile='AppIcon', CFBundleShortVersionString='1.2.1',
-                    CFBundleVersion='4', CFBundleDevelopmentRegion='zh_CN',
+                    CFBundleIconFile='AppIcon', CFBundleShortVersionString=VERSION['version'],
+                    CFBundleVersion=str(VERSION['build']), CFBundleDevelopmentRegion='zh_CN',
                     LSMinimumSystemVersion='13.0', NSHighResolutionCapable=True,
                     NSPrincipalClass='NSApplication', LSApplicationCategoryType='public.app-category.productivity')
         (contents / 'Info.plist').write_bytes(plistlib.dumps(info))
@@ -53,5 +58,19 @@ def build(destination):
         print(destination)
 
 
+def package(bundle, destination):
+    with zipfile.ZipFile(destination, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        for f in sorted(bundle.rglob('*')):
+            if f.is_file() and f.name!='.DS_Store':
+                archive.write(f, f.relative_to(bundle.parent).as_posix())
+
+
 if __name__ == '__main__':
-    build(ROOT / (APP+'.app'))
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--zip', type=Path, help='同时生成可供应用内更新的安装包')
+    args = parser.parse_args()
+    bundle = ROOT / (APP+'.app')
+    build(bundle)
+    if args.zip:
+        package(bundle, args.zip)

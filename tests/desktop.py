@@ -23,6 +23,20 @@ scenario = r'''
         try await waitFor { model.connected }
         precondition(model.workspaces.count==2 && model.current?.name=="2026")
         precondition(model.current?.count==2000)
+        let update = UpdatePlan(current:"1.2.1",latest:"1.3.0",ticket:"test",notes:"新功能",app:true,project:true)
+        model.presentUpdate(update)
+        precondition(model.updateDialog?.plan?.ticket=="test" && model.updateDialog!.text.contains("新功能"))
+        model.updateDialog = nil
+        precondition(!model.installing && model.canStart)
+        let same = UpdatePlan(current:"1.3.0",latest:"1.3.0",ticket:"same",notes:"",app:false,project:false)
+        model.presentUpdate(same)
+        precondition(model.updateDialog?.plan == nil && model.updateDialog!.title.contains("最新"))
+        model.updateDialog = nil
+        let projectOnly = UpdatePlan(current:"1.3.0",latest:"1.3.0",ticket:"project",notes:"",app:false,project:true)
+        model.presentUpdate(projectOnly)
+        precondition(model.updateDialog?.plan?.project==true && model.updateDialog?.plan?.app==false)
+        model.updateDialog = nil
+        print("PASS  版本信息、稍后、当前最新和仅项目文件更新")
         model.selected = "测试 2027"
         precondition(model.current?.count==1)
         model.continuous = false
@@ -58,6 +72,12 @@ scenario = r'''
         try JSONSerialization.data(withJSONObject:fakeState).write(to:stateFile)
         model.refresh()
         precondition(model.phase == .waiting && model.active && !model.canStart && model.summary.contains("5 分钟"))
+        model.presentUpdate(update)
+        precondition(model.updateDialog?.plan == nil && model.updateDialog!.text.contains("任务结束"))
+        model.installUpdate(update)
+        precondition(!model.installing && model.updateDialog?.plan == nil)
+        model.updateDialog = nil
+        print("PASS  任务运行时可检查版本，拒绝安装")
         try oldInfo.write(to:infoFile)
         try oldState.write(to:stateFile)
         try await waitFor { model.phase == .stopped }

@@ -73,6 +73,29 @@ private struct Workspace: Decodable, Identifiable {
     var ratio: Double { count > 0 ? Double(completed) / Double(count) : 0 }
 }
 
+private struct UpdatePlan: Decodable {
+    let current, latest, ticket, notes: String
+    let app, project: Bool
+}
+private struct UpdateDialog: Identifiable {
+    let id = UUID()
+    let title, text: String
+    var plan: UpdatePlan? = nil
+}
+private struct Installed: Decodable { let restart: Bool }
+
+private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+
+private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: UpdatePlan? = nil) -> (T?, String?) {
+    guard let helper = Bundle.main.url(forResource: "updater", withExtension: "py") else {
+        return (nil, "本机应用缺少更新组件，请重新下载安装包。")
+    }
+    var args = ["-I", "-B", helper.path, plan == nil ? "check" : "install", Bundle.main.bundleURL.path]
+    if let plan { args.append(plan.ticket) }
+    let (data, error) = callScript(in: root, args: args)
+    return (try? JSONDecoder().decode(type, from:data), error)
+}
+
 @MainActor private final class Controller: ObservableObject {
     let folder: URL
     let defaults: UserDefaults
@@ -83,6 +106,9 @@ private struct Workspace: Decodable, Identifiable {
     @Published var phase: Phase = .missing
     @Published var message = ""
     @Published var busy = false
+    @Published var checking = false
+    @Published var installing = false
+    @Published var updateDialog: UpdateDialog?
     @Published var active = false
     @Published var notice = ""
     @Published var workspaces: [Workspace] = []
@@ -91,10 +117,10 @@ private struct Workspace: Decodable, Identifiable {
     @Published var connectionError = ""
     private var lastQuery = Date.distantPast
     private var lastRunWorkspace: String?
-    var frozen: Bool { busy || active }
+    var frozen: Bool { busy || active || installing }
     var current: Workspace? { workspaces.first { $0.name == selected } }
     var connected: Bool { current != nil && connectionError.isEmpty }
-    var canStart: Bool { !frozen && !fetching && connected && validation == nil }
+    var canStart: Bool { !frozen && !checking && !fetching && connected && validation == nil }
     init(_ url: URL, defaults: UserDefaults = .standard, load: Bool = true) {
         folder = url
         self.defaults = defaults
@@ -105,8 +131,81 @@ private struct Workspace: Decodable, Identifiable {
         refresh()
         if load { discover() }
     }
+    func checkUpdates() {
+        guard !checking && !installing && !busy else { return }
+        checking = true
+        let root = folder
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (plan, error) = updateHelper(UpdatePlan.self, in:root)
+            DispatchQueue.main.async {
+                self.checking = false
+                self.refresh()
+                guard let plan else {
+                    self.updateDialog = UpdateDialog(title:"检查更新失败", text:error ?? "无法读取 GitHub 版本信息，请稍后重试。")
+                    return
+                }
+                self.presentUpdate(plan)
+            }
+        }
+    }
+
+    func presentUpdate(_ plan: UpdatePlan) {
+        guard plan.app || plan.project else {
+            updateDialog = UpdateDialog(title:"已是最新版本", text:"AI4S 论文标注 v\(plan.current) 和配套项目文件均已是最新版本。")
+            return
+        }
+        let title = plan.app ? "发现新版本 v\(plan.latest)" : "项目文件可更新"
+        var text = "当前版本 v\(plan.current)"
+        if !plan.notes.isEmpty { text += "\n\n" + plan.notes }
+        if active || busy {
+            updateDialog = UpdateDialog(title:title, text:text+"\n\n本机任务结束后，请再次检查更新并安装。")
+            return
+        }
+        let target = plan.app ? (plan.project ? "应用和配套项目文件" : "应用") : "配套项目文件"
+        text += "\n\n将更新\(target)，保留本机设置。" + (plan.app ? "完成后应用会重新打开。" : "")
+        updateDialog = UpdateDialog(title:title, text:text, plan:plan)
+    }
+
+    func installUpdate(_ plan: UpdatePlan) {
+        refresh()
+        guard !frozen && !checking else {
+            updateDialog = UpdateDialog(title:"暂时不能安装", text:"请等本机任务结束后再更新。")
+            return
+        }
+        installing = true
+        let root = folder
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (result, error) = updateHelper(Installed.self, in:root, plan:plan)
+            DispatchQueue.main.async {
+                guard let result else {
+                    self.installing = false
+                    self.updateDialog = UpdateDialog(title:"未完成更新", text:error ?? "无法确认安装结果，请再次检查版本。")
+                    return
+                }
+                if !result.restart {
+                    self.installing = false
+                    self.discover()
+                    self.updateDialog = UpdateDialog(title:"更新完成", text:"配套项目文件已更新，本机设置已保留。")
+                    return
+                }
+                let config = NSWorkspace.OpenConfiguration()
+                config.createsNewApplicationInstance = true
+                NSWorkspace.shared.openApplication(at:Bundle.main.bundleURL, configuration:config) { app, _ in
+                    DispatchQueue.main.async {
+                        self.installing = false
+                        if app != nil {
+                            NSApp.terminate(nil)
+                        } else {
+                            self.updateDialog = UpdateDialog(title:"安装已完成", text:"请退出并重新打开应用，以使用新版本。")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func discover() {
-        guard !fetching else { return }
+        guard !fetching && !installing else { return }
         fetching = true
         notice = ""
         let root = folder
@@ -157,6 +256,7 @@ private struct Workspace: Decodable, Identifiable {
         return nil
     }
     var summary: String {
+        if installing { return "正在下载并校验更新，请保持应用打开…" }
         if !notice.isEmpty { return notice }
         if active || phase == .error { return message }
         if !connectionError.isEmpty { return connectionError }
@@ -341,10 +441,30 @@ private struct Panel: View {
                         .font(.system(size: 25, weight: .medium)).foregroundStyle(.white)
                 }.frame(width: 47, height: 47)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("AI4S 论文标注").font(.system(size: 20, weight: .semibold))
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text("AI4S 论文标注").font(.system(size: 20, weight: .semibold))
+                        Text("v" + appVersion).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    }
                     Text("Astra 6.3 轻度  ·  每块 500 篇").font(.system(size: 12.5)).foregroundStyle(.secondary)
                 }
-                Spacer()
+                Spacer(minLength: 0)
+                Button { model.checkUpdates() } label: {
+                    HStack(spacing: 4) {
+                        if model.checking || model.installing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                        }
+                        Text(model.installing ? "更新中" : model.checking ? "检查中" : "检查更新")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .padding(.vertical, 6).padding(.horizontal, 7)
+                    .background(Brand.accent.opacity(0.075), in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(Brand.accent).fixedSize()
+                .help("检查应用和配套项目文件更新")
+                .disabled(model.checking || model.installing || model.busy)
                 HStack(spacing: 6) {
                     Circle().fill(model.phase.tint).frame(width: 7, height: 7)
                     Text(model.phase.rawValue).font(.system(size: 12, weight: .medium))
@@ -367,14 +487,14 @@ private struct Panel: View {
                             }
                         }
                         .labelsHidden().frame(maxWidth: 214, alignment: .trailing)
-                        .disabled(model.busy || model.fetching)
+                        .disabled(model.busy || model.fetching || model.installing)
                     }
                     Button { model.discover() } label: {
                         Image(systemName: "arrow.clockwise")
                             .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.plain).foregroundStyle(Brand.accent)
-                    .help("刷新线上工作区和进度").disabled(model.fetching || model.busy)
+                    .help("刷新线上工作区和进度").disabled(model.fetching || model.busy || model.installing)
                     .accessibilityLabel("刷新线上工作区和进度")
                 }
                 if let w = model.current, w.issue == nil {
@@ -474,6 +594,14 @@ private struct Panel: View {
         .padding(.horizontal, 26).padding(.top, 12).padding(.bottom, 12)
         .frame(width: 486, height: 518)
         .background(Color(nsColor: .windowBackgroundColor))
+        .alert(item: $model.updateDialog) { dialog in
+            if let plan = dialog.plan {
+                return Alert(title:Text(dialog.title), message:Text(dialog.text),
+                             primaryButton:.default(Text("立即更新")) { model.installUpdate(plan) },
+                             secondaryButton:.cancel(Text("稍后")))
+            }
+            return Alert(title:Text(dialog.title), message:Text(dialog.text), dismissButton:.default(Text("好")))
+        }
         .onChange(of: model.selected) { _ in
             if !model.active { model.retry = false }
             model.remember()
@@ -488,7 +616,12 @@ private struct Panel: View {
     }
 }
 
-@MainActor private class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor private class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var controller: Controller?
+    func windowShouldClose(_ sender: NSWindow) -> Bool { controller?.installing != true }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        controller?.installing == true ? .terminateCancel : .terminateNow
+    }
     var window: NSWindow!
     func applicationDidFinishLaunching(_ note: Notification) {
         let bar = NSMenu()
@@ -513,10 +646,12 @@ private struct Panel: View {
         guard let root = projectRoot() else { NSApp.terminate(nil); return }
         let model = Controller(root)
         #endif
+        controller = model
         let host = NSHostingView(rootView: Panel(model: model))
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 486, height: 518),
                           styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
+        window.delegate = self
         window.title = "AI4S 论文标注"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true

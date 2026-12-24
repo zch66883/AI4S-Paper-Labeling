@@ -41,6 +41,14 @@ GitHub 首页顶部显示所有工作区的总体进度。展开工作区名称�
 
 应用支持 macOS 13 及以上的 Apple 芯片和 Intel Mac。解压随附的应用包，或安装 Swift 和 Mac 命令行开发工具后运行 `python3 desktop/build.py` 构建。运行还需要 Python 3.9+、Git 和已登录的 Codex CLI。
 
+## 检查更新
+
+从 v1.3.0 起，点击窗口顶部的 **检查更新** 查看版本和更新说明。选择 **稍后** 可继续使用当前版本。选择 **立即更新** 后，程序下载并校验正式版安装包，同步配套项目文件，再重新打开应用。如果只有脚本、词表或配置发生变化，只同步项目文件。进度、领取记录和结果变化不会触发软件更新。
+
+每台电脑独立更新。本机标注期间可以查看版本，任务结束后再安装。更新沿用本机设置，只支持本仓库 `main` 分支的快进更新。遇到未提交的修改、分叉历史或文件冲突时会提示处理。安装包校验失败时保留旧应用。
+
+**从 v1.2.1 及更早版本升级**　先等当前标注结束，在项目目录执行 `git pull --ff-only origin main`，然后[下载最新版应用](https://github.com/zch66883/AI4S-Paper-Labeling/releases/latest/download/AI4S-Paper-Labeling-macOS.zip)并替换旧应用。之后可直接在应用内检查更新。
+
 ## 标注与补标
 
 每个工作区提供已整理好的论文记录，字段名称和数量由工作区决定。每块 500 篇，尾块按实际数量。首次标注和补标都将每篇论文的全部字段作为论文信息，连同块内位置、词表和提示词发送给模型。补标时只发送需要补标的记录，并附上次异常原因。
@@ -98,9 +106,14 @@ python3 scripts/monitor.py --workspaces
 | 手动检查该区失联任务并写入远端 | `python3 scripts/claim.py --workspace 2026 --expire --apply` |
 | 离线模拟测试 | `python3 tests/offline.py` |
 | 网络恢复及单会话故障测试 | `python3 tests/recovery.py` |
+| Mac 应用更新测试，使用临时仓库和本地安装包 | `python3 tests/update.py` |
 | Mac 界面控制逻辑测试 | `python3 tests/desktop.py` |
 
 直接从终端启动的调度器独立运行，不受 Mac 窗口关闭影响。只有启动标注会调用实际模型。离线测试使用临时本机 Git 仓库、合成记录和模拟会话。
+
+## 发布 Mac 版本
+
+维护者在 [desktop/version.json](desktop/version.json) 中填写三段式版本号并递增构建号，用 `python3 desktop/build.py --zip ../AI4S-Paper-Labeling-macOS.zip` 生成安装包，用 `python3 tests/update.py ../AI4S-Paper-Labeling-macOS.zip` 验证。将对应提交推送到 `main`，在 GitHub 创建与版本号一致的正式 Release（标签为 `v` 加版本号），附上同名 ZIP。更新说明优先显示发布说明的前三条列表项。
 
 ## 项目目录
 
