@@ -1,0 +1,11 @@
+{
+  "year": "2026",
+  "batch_size": 500,
+  "model": "gpt-6.3-astra",
+  "effort": "low",
+  "default_workers": 4,
+  "timeout_seconds": 1500,
+  "lease_seconds": 600,
+  "heartbeat_seconds": 180,
+  "rules": "AI4S标签词表_v1.6.md"
+}

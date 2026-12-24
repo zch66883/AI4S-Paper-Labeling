@@ -1,0 +1,12 @@
+.local/
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.env.*
+*.log
+*.pem
+*.key
+.venv/
+
+/AI4S 论文标注.app/
