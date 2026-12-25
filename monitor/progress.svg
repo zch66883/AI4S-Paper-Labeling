@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="248" viewBox="0 0 720 248" role="img" aria-labelledby="summary">
-  <title id="summary">总体进度 16.95%，已标注 31,500 / 185,804 篇，已完成 63 / 372 块，进行中 4 块，待领取 305 块，异常 0 块。更新于 2026-12-25 14:36 北京时间</title>
+  <title id="summary">总体进度 16.95%，已标注 31,500 / 185,804 篇，已完成 63 / 372 块，进行中 4 块，待领取 305 块，异常 0 块。更新于 2026-12-25 14:37 北京时间</title>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; font-variant-numeric: tabular-nums; fill: #162d36; font-size: 18px }
     .card { fill: #f8fbfc; stroke: #d5e3e7 }
@@ -26,7 +26,7 @@
   </style>
   <rect class="card" x=".5" y=".5" width="719" height="247" rx="16"/>
   <text class="heading" x="28" y="40">总体进度</text>
-  <text class="muted" x="692" y="39" text-anchor="end">更新于 2026-12-25 14:36 北京时间</text>
+  <text class="muted" x="692" y="39" text-anchor="end">更新于 2026-12-25 14:37 北京时间</text>
   <text class="percent" x="26" y="100">16.95%</text>
   <text x="692" y="99" text-anchor="end"><tspan class="muted">已标注 </tspan><tspan class="number">31,500</tspan><tspan> / 185,804 篇</tspan></text>
   <svg x="28" y="120" width="664" height="12">
