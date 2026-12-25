@@ -2,7 +2,7 @@
   "version": 1,
   "year": "2026",
   "identity": "39f078afdc7104a96c700aceb041b3225bf0acde602b745d597cadb92f186fef",
-  "updated": 1798195778,
+  "updated": 1798195797,
   "tasks": {
     "001": {
       "count": 500,
@@ -1063,11 +1063,12 @@
     },
     "107": {
       "count": 500,
-      "status": "running",
       "device": "node-748d5d52",
+      "claim": "52eb59a139e84bba951e6668dcff7534",
       "started": 1798195778,
-      "until": 1798196378,
-      "claim": "52eb59a139e84bba951e6668dcff7534"
+      "ended": 1798195797,
+      "status": "error",
+      "reason": "quota_exhausted"
     },
     "108": {
       "count": 500,
@@ -2130,26 +2131,26 @@
       "status": "pending"
     }
   },
-  "attempts": 106,
+  "attempts": 107,
   "input_tokens": 18206169,
   "output_tokens": 2895946,
-  "missing_usage": 3,
+  "missing_usage": 4,
   "totals": {
     "pending": {
       "batches": 265,
       "papers": 132304
     },
     "running": {
-      "batches": 1,
-      "papers": 500
+      "batches": 0,
+      "papers": 0
     },
     "done": {
       "batches": 103,
       "papers": 51500
     },
     "error": {
-      "batches": 3,
-      "papers": 1500
+      "batches": 4,
+      "papers": 2000
     }
   }
 }
