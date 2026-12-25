@@ -144,7 +144,8 @@ def test_read_retry():
     ok = subprocess.CompletedProcess([], 0, b"ok", b"")
     for cmd, replies in [("cat-file", [lost, ok]), ("fetch", [lost, lost, ok]),
                          ("fetch", [lost]*3), ("fetch", [denied]), ("push", [lost])]:
-        with patch("sync.subprocess.run", side_effect=replies) as run, patch("sync.time.sleep"):
+        with patch("sync.sync_log"), patch("sync.time.sleep"), \
+                patch("sync.subprocess.run", side_effect=replies) as run:
             assert git(cmd, check=False) is replies[-1]
             assert run.call_count == len(replies)
     print("PASS  临时网络故障只重试读取，写入与认证失败不重复执行", flush=True)

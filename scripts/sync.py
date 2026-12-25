@@ -3,10 +3,12 @@ import hashlib
 import json
 import os
 import random
+import re
 import subprocess
 import tempfile
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from common import ROOT, manifest, require, result_path, state_path, workspace
@@ -22,6 +24,16 @@ TRANSIENT = (b"ssl_error_syscall", b"connection reset", b"early eof", b"unexpect
              b"empty reply from server", b"remote end hung up unexpectedly", b"unexpected eof",
              b"connection refused", b"recv failure", b"couldn't connect to server")
 RECOVERY_SECONDS = 300
+REF_RETRIES = 5
+# A compare-and-swap mismatch or a competing .lock file on a local fetch
+# destination. Exclude broken refs, directory/file collisions and unrelated locks.
+REF_RACE = re.compile(
+    rb"^error: (?:cannot lock ref|cannot update ref) '(refs/remotes/origin/main|refs/ai4s/[0-9a-f]{32})': "
+    rb"(?:is at [0-9a-f]+ but expected [0-9a-f]+|reference already exists|"
+    rb"unable to create '[^\n]*?/\1\.lock': file exists)[.]?$", re.MULTILINE)
+DENIED = (b"authentication failed", b"permission denied", b"error: 401", b"error: 403",
+          b"repository not found", b"certificate problem", b"could not read username",
+          b"access denied", b"invalid username or token")
 
 
 class NetworkError(RuntimeError):
@@ -32,44 +44,97 @@ class NetworkTimeout(RuntimeError):
     pass
 
 
-def temporary(stderr):
+def failure(stderr):
+    """Only return known literals. Raw stderr may include credentials or hook output."""
     text = stderr.lower()
-    if any(k in text for k in (b"authentication failed", b"permission denied", b"error: 401",
-                               b"error: 403", b"repository not found", b"certificate problem")):
-        return False
-    return any(k in text for k in TRANSIENT)
+    for marker in DENIED:
+        if marker in text:
+            return "access", marker.decode()
+    for marker in TRANSIENT:
+        if marker in text:
+            return "network", marker.decode().strip()
+    race = REF_RACE.search(text)
+    if race:
+        return "ref_conflict", "origin/main" if race[1].endswith(b"/main") else "private_ref"
+    if b"non-fast-forward" in text or b"(fetch first)" in text:
+        return "push_conflict", "remote advanced"
+    return "git_error", "unclassified"
 
 
-def git(*args, data=None, env=None, check=True, until=None):
+def temporary(stderr):
+    return failure(stderr)[0] == "network"
+
+
+def sync_log(source, command, event, attempt, code=None, category=None, detail=None, delay=None):
+    # One append per record across processes. Diagnostics must never abort a task.
+    try:
+        folder = ROOT / ".local"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        record = dict(time=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                      pid=os.getpid(), source=source, command=command, event=event,
+                      attempt=attempt, code=code, category=category, detail=detail,
+                      delay_seconds=round(delay, 3) if delay is not None else None)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(folder / "sync.jsonl", flags, 0o600)
+        try:
+            os.write(fd, (json.dumps(record) + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def git(*args, data=None, env=None, check=True, until=None, source="git"):
     e = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     if env:
         e.update(env)
-    # cat-file can fetch missing blobs in a partial clone. Never replay a push here.
-    reading = args[0] in ("fetch", "cat-file")
-    deadline = min(time.monotonic() + 150, until or float("inf"))
-    for attempt in range(3):
+    # Only retry reads. Repo.change verifies the remote history after an uncertain push.
+    cmd = args[0]
+    reading = cmd in ("fetch", "cat-file")
+    deadline = min(time.monotonic() + 150, until if until is not None else float("inf"))
+    ref_retries = net_retries = 0
+    while True:
+        attempt = 1 + ref_retries + net_retries
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            sync_log(source, cmd, "failed", attempt, category="timeout", detail="deadline")
             raise NetworkTimeout("等待 GitHub 恢复超时")
         try:
             p = subprocess.run(["git", *args], cwd=ROOT, env=e, input=data, capture_output=True,
                                timeout=remaining)
         except subprocess.TimeoutExpired as exc:
+            sync_log(source, cmd, "failed", attempt, category="timeout", detail="git timeout")
             if reading:
                 raise NetworkError("GitHub 读取超时") from exc
             raise
-        if not p.returncode or not reading or not temporary(p.stderr):
-            break
-        delay = 1 + attempt
-        if attempt == 2 or time.monotonic() + delay >= deadline:
-            if check:
-                raise NetworkError("GitHub 暂时无法连接")
-            break
-        time.sleep(delay)
-    if check and p.returncode:
-        # Do not print URLs with embedded credentials or raw hook output.
-        raise RuntimeError(f"git {args[0]} 失败 ({p.returncode})，请检查网络、仓库和权限")
-    return p
+        if not p.returncode:
+            if attempt > 1:
+                sync_log(source, cmd, "recovered", attempt, code=0)
+            return p
+
+        category, detail = failure(p.stderr)
+        delay = None
+        if cmd == "fetch" and category == "ref_conflict" and ref_retries < REF_RETRIES:
+            delay = random.uniform(.4, .6) * (2 ** ref_retries)
+            ref_retries += 1
+        elif reading and category == "network" and net_retries < 2:
+            net_retries += 1
+            delay = net_retries
+        if delay is not None and time.monotonic() + delay < deadline:
+            sync_log(source, cmd, "retry", attempt, p.returncode, category, detail, delay)
+            time.sleep(delay)
+            continue
+
+        # Other unchecked commands include normal probes such as diff --quiet.
+        if check or reading or cmd == "push":
+            sync_log(source, cmd, "failed", attempt, p.returncode, category, detail)
+        if not check:
+            return p
+        if reading and category == "network":
+            raise NetworkError("GitHub 暂时无法连接")
+        hint = {"ref_conflict": "本地 Git 引用冲突，请稍后重试",
+                "access": "请检查仓库、访问权限和证书"}.get(category, "请检查仓库和本机同步日志")
+        raise RuntimeError(f"git {cmd} 失败 ({p.returncode})，{hint}")
 
 
 def blob(content, algo="sha1"):
@@ -78,6 +143,8 @@ def blob(content, algo="sha1"):
 
 class Remote:
     """One private ref and a temporary index per coordinator, shared remote main."""
+    source = "catalog"
+
     def __init__(self):
         self.ref = "refs/ai4s/" + uuid.uuid4().hex
         require(Path(git("rev-parse", "--show-toplevel").stdout.decode().strip()).resolve()
@@ -107,7 +174,7 @@ class Remote:
     def git(self, *args, env=None, **kw):
         if args[0] in ("fetch", "cat-file", "push"):
             kw["until"] = self.deadline
-        return git(*args, env={**self.env, **(env or {})}, **kw)
+        return git(*args, env={**self.env, **(env or {})}, source=self.source, **kw)
 
     def __enter__(self):
         return self
@@ -116,8 +183,10 @@ class Remote:
         self.git("update-ref", "-d", self.ref, check=False)
 
     def fetch(self):
-        self.git("fetch", "--filter=blob:none", "--quiet", "--no-recurse-submodules", "--no-tags", "--no-write-fetch-head",
-            "origin", f"{MAIN}:{self.ref}")
+        # An explicit destination alone still lets remote.origin.fetch update
+        # origin/main. A dashboard and scheduler in one clone must not share it.
+        self.git("fetch", "--filter=blob:none", "--quiet", "--no-recurse-submodules",
+                 "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", f"{MAIN}:{self.ref}")
         return self.git("rev-parse", self.ref).stdout.decode().strip()
 
     def directories(self, base):
@@ -158,6 +227,7 @@ class Remote:
 
 
 class Repo(Remote):
+    source = "workspace"
     min_gap = 11
     on_wait = None  # Only the scheduler opts in. Dashboard refreshes stay short.
     cancel_wait = None
