@@ -2,7 +2,7 @@
   "version": 1,
   "year": "2026",
   "identity": "39f078afdc7104a96c700aceb041b3225bf0acde602b745d597cadb92f186fef",
-  "updated": 1798177240,
+  "updated": 1798177256,
   "tasks": {
     "001": {
       "count": 500,
@@ -326,11 +326,13 @@
     },
     "033": {
       "count": 500,
-      "status": "running",
       "device": "node-748d5d52",
+      "claim": "c03a490510b84d22b18eb82296c37b6c",
       "started": 1798176804,
-      "until": 1798177685,
-      "claim": "c03a490510b84d22b18eb82296c37b6c"
+      "ended": 1798177256,
+      "status": "done",
+      "sha256": "62e6eadbdd5fb0d87d951b17aa67c2dd56c979e574bff0b701b584ba375b21a3",
+      "oid": "6e0dea53fe40027c6a1f4f5f75cf9f6fcc698099"
     },
     "034": {
       "count": 500,
@@ -1701,9 +1703,9 @@
       "status": "pending"
     }
   },
-  "attempts": 32,
-  "input_tokens": 5640533,
-  "output_tokens": 900233,
+  "attempts": 33,
+  "input_tokens": 5816256,
+  "output_tokens": 928528,
   "missing_usage": 0,
   "totals": {
     "pending": {
@@ -1711,12 +1713,12 @@
       "papers": 167804
     },
     "running": {
-      "batches": 4,
-      "papers": 2000
+      "batches": 3,
+      "papers": 1500
     },
     "done": {
-      "batches": 32,
-      "papers": 16000
+      "batches": 33,
+      "papers": 16500
     },
     "error": {
       "batches": 0,
