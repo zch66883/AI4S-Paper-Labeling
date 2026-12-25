@@ -2,7 +2,7 @@
   "version": 1,
   "year": "2026",
   "identity": "39f078afdc7104a96c700aceb041b3225bf0acde602b745d597cadb92f186fef",
-  "updated": 1798180860,
+  "updated": 1798180874,
   "tasks": {
     "001": {
       "count": 500,
@@ -679,7 +679,7 @@
       "status": "running",
       "device": "node-00829967",
       "started": 1798180753,
-      "until": 1798181353,
+      "until": 1798181474,
       "claim": "a7190ac2356d428ea92ea9d304ef087c"
     },
     "069": {
@@ -695,7 +695,7 @@
       "status": "running",
       "device": "node-00829967",
       "started": 1798180841,
-      "until": 1798181441,
+      "until": 1798181474,
       "claim": "aef95f9688cd48d696b406fbd5be6a42"
     },
     "071": {
