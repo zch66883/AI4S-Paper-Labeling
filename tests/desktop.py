@@ -23,7 +23,7 @@ scenario = r'''
         }
         try await waitFor { !model.connected }
         precondition(!model.canStart && model.connectionTitle == "未连接" && model.automatic)
-        precondition(model.arguments(start:true,errorsFirst:true) == nil)
+        precondition(!model.errorsFirst && model.arguments(start:true) == nil)
         precondition(model.taskFeedback.tone == .gray && model.setupFeedback.tone == .white)
         precondition(Set(Phase.allCases.map(\.tone)) == Set(Signal.allCases))
         for phase in Phase.allCases {
@@ -72,14 +72,17 @@ scenario = r'''
         precondition(model.taskFeedback.detail.contains("2 块") && model.canStart)
         model.batches = "5"
         precondition(model.canStart && model.taskFeedback.detail.contains("5 块") && model.arguments(start:true)!.suffix(2)==["--blocks","5"])
-        precondition(model.arguments(start:true,errorsFirst:true)!.suffix(3)==["--errors-first","--blocks","5"])
         precondition(!model.arguments(start:true)!.contains("--errors-first"))
+        model.errorsFirst = true
+        model.refresh()
+        precondition(!model.active && !model.busy && model.errorsFirst && model.taskFeedback.detail.contains("先处理异常块"))
+        precondition(model.arguments(start:true)!.suffix(3)==["--errors-first","--blocks","5"])
         model.mode = .timed
         model.batches = "0"
         model.deadline = Date().addingTimeInterval(-90)
         precondition(!model.canStart && model.validation!.contains("截止时间") && model.arguments(start:true)==nil)
         precondition(model.taskFeedback.tone == .red && model.taskFeedback.detail == model.validation)
-        precondition(model.arguments(start:true,errorsFirst:true) == nil)
+        precondition(model.errorsFirst && model.arguments(start:true) == nil)
         // Beijing dates must map to the same absolute instant either side of
         // daylight saving elsewhere. Include a day/year rollover and hidden seconds.
         let iso = ISO8601DateFormatter()
@@ -96,29 +99,41 @@ scenario = r'''
         let target = (Int(Date().timeIntervalSince1970)/60+90)*60
         model.deadline = Date(timeIntervalSince1970:Double(target+59))
         precondition(model.canStart && model.taskFeedback.detail.contains("北京时间") && model.scopeDescription.contains("跨工作区"))
-        precondition(model.arguments(start:true,errorsFirst:true)!.suffix(3)==["--errors-first","--deadline",String(target)])
+        precondition(model.arguments(start:true)!.suffix(3)==["--errors-first","--deadline",String(target)])
         let timed = model.arguments(start:true)!
         precondition(timed.suffix(2)==["--deadline",String(target)] && !timed.contains("--blocks") && !timed.contains("--current-only"))
         model.remember()
         let restored=Controller(root,defaults:preferences,load:false)
         precondition(restored.mode == .timed && restored.cutoff==target)
-        precondition(restored.deadline==model.deadline)
+        precondition(restored.deadline==model.deadline && !restored.errorsFirst)
         print("PASS  北京时间跨日与跨年、隐藏秒数、过期禁领和旧截止时刻原样恢复")
         model.mode = .current
         model.batches = "0"
         precondition(model.canStart && model.scopeDescription.contains(first))
-        precondition(model.errorActionHelp.contains("当前工作区"))
-        precondition(model.arguments(start:true,errorsFirst:true)!.suffix(2)==["--errors-first","--current-only"])
+        precondition(model.priorityHelp.contains("当前工作区"))
+        precondition(model.arguments(start:true)!.suffix(2)==["--errors-first","--current-only"])
         precondition(model.arguments(start:true)!.contains("--current-only") && !model.arguments(start:true)!.contains("--blocks"))
         model.remember()
         precondition(Controller(root,defaults:preferences,load:false).mode == .current)
         model.batches = "5"
         model.mode = .continuous
+        precondition(model.priorityHelp.contains("各工作区") && model.taskFeedback.detail.contains("异常块"))
+        precondition(model.arguments(start:true)!.last == "--errors-first")
+        precondition(model.arguments(start:false)==["stop"])
+        for mode in ClaimMode.allCases {
+            model.mode = mode
+            model.errorsFirst = false
+            let normal = model.arguments(start:true)!
+            precondition(!normal.contains("--errors-first"))
+            model.errorsFirst = true
+            let priority = model.arguments(start:true)!
+            precondition(priority.count == normal.count + 1 && priority.filter { $0 != "--errors-first" } == normal)
+        }
+        model.mode = .continuous
+        model.errorsFirst = false
         precondition(model.taskFeedback.detail.contains("队尾") && !model.arguments(start:true)!.contains("--blocks") && !model.arguments(start:true)!.contains("--current-only"))
-        precondition(model.errorActionHelp.contains("各工作区"))
-        precondition(model.arguments(start:true,errorsFirst:true)!.last == "--errors-first")
-        precondition(model.arguments(start:false,errorsFirst:true)==["stop"])
-        print("PASS  未连接禁止领取、导入凭证、已连接、跨区重新核验、块数校验和一次性异常优先参数")
+        precondition(!model.busy && !model.active && !FileManager.default.fileExists(atPath:model.local.appendingPathComponent("scheduler.json").path))
+        print("PASS  未连接禁止领取、导入凭证、已连接、跨区重新核验、块数校验和异常勾选参数")
         let update = UpdatePlan(current:"2.1.1",latest:"2.1.2",ticket:"test",notes:"更新内容",app:true)
         model.presentUpdate(update)
         precondition(model.updateDialog?.plan?.ticket=="test" && model.updateDialog!.text.contains("更新内容"))
@@ -159,15 +174,19 @@ scenario = r'''
         let stateFile = local.appendingPathComponent("run-state.json")
         model.mode = .fixed
         model.batches = "2"
-        model.act(start:true,errorsFirst:true)
+        model.errorsFirst = true
+        model.refresh()
+        precondition(model.errorsFirst && !model.active && model.mode == .fixed)
+        model.act(start:true)
         try await waitFor { model.active && model.message.contains("处理异常块") }
-        precondition(!model.canStart && model.arguments(start:true,errorsFirst:true)==nil)
+        precondition(model.errorsFirst && model.frozen && !model.canStart && model.arguments(start:true)==nil)
         try await waitFor { model.active && model.message.contains("已领 2 块") }
-        precondition(!model.message.contains("处理异常块"))
+        precondition(model.errorsFirst && !model.message.contains("处理异常块"))
         try await waitFor { model.phase == .done && !model.active }
         precondition(model.message.contains("完成 2 块"))
-        precondition(!model.arguments(start:true)!.contains("--errors-first"))
-        print("PASS  异常块按钮先处理红块再领取普通块，两阶段不能重复启动，下次恢复默认")
+        precondition(!model.errorsFirst && !model.arguments(start:true)!.contains("--errors-first"))
+        precondition(model.mode == .fixed && model.batches == "2")
+        print("PASS  勾选不启动，点开始后先红块再普通块，运行期间锁定，结束后只取消异常勾选")
         let pid = ProcessInfo.processInfo.processIdentifier
         let fakeInfo: [String:Any] = ["pid":pid,"device":"wait","workers":1,"workspace":first]
         let fakeState: [String:Any] = ["pid":pid,"phase":"waiting","issued":1,"completed":0,"failed":0,"reason":""]

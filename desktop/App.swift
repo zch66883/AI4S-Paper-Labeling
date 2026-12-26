@@ -9,6 +9,7 @@ private struct Scheduler: Decodable {
     let workers: Int
     let batches: Int?
     let currentOnly: Bool?
+    let errorsFirst: Bool?
     let deadline: TimeInterval?
     let workspace: String
 }
@@ -228,6 +229,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var workers: String
     @Published var batches: String
     @Published var mode: ClaimMode
+    @Published var errorsFirst = false
     @Published var deadline: Date
     @Published var phase: Phase = .missing
     @Published var message = ""
@@ -271,9 +273,12 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     var current: Workspace? { workspaces.first { $0.name == selected } }
     var connected: Bool { current?.device != nil && connectionError.isEmpty && !(active && phase == .waiting) }
     var canStart: Bool { !frozen && !fetching && connected && validation == nil }
-    var errorActionHelp: String {
+    var prioritySummary: String {
         let scope = mode == .current ? "当前工作区" : "各工作区"
-        return "处理异常块并开始标注。仅本次先处理\(scope)已有的异常块，再领取普通块。"
+        return "先处理\(scope)已有的异常块，再领取普通块"
+    }
+    var priorityHelp: String {
+        "勾选后点「开始标注」，\(prioritySummary)。仅本次生效，未勾选时跳过异常块。"
     }
     var scopeDescription: String {
         switch mode {
@@ -566,7 +571,15 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             return Feedback(phase.tone, phase.rawValue, detail, phase.symbol)
         }
         let hint: String
-        if mode == .fixed, let n = number(batches) {
+        if errorsFirst {
+            if mode == .fixed, let n = number(batches) {
+                hint = "先处理异常块，再领普通块，合计最多 \(n) 块。"
+            } else if mode == .timed {
+                hint = "先处理异常块，再领普通块，按北京时间停领。"
+            } else {
+                hint = prioritySummary + "。"
+            }
+        } else if mode == .fixed, let n = number(batches) {
             hint = "本轮最多领取 \(n) 块，每次领取都计入上限。"
         } else if mode == .timed {
             hint = "按北京时间停领，已领的块继续处理并提交。"
@@ -603,6 +616,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         guard !busy else { return }
         let local = folder.appendingPathComponent(".local")
         guard let info: Scheduler = read(local.appendingPathComponent("scheduler.json")) else {
+            if active { errorsFirst = false }
             active = false
             incompleteRun = false
             message = ""
@@ -623,6 +637,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         let stop = local.appendingPathComponent("STOP-" + info.device)
         if running {
             if !wasActive {
+                errorsFirst = info.errorsFirst ?? false
                 workers = String(info.workers)
                 if let end = info.deadline {
                     deadline = Date(timeIntervalSince1970:end)
@@ -709,10 +724,11 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             message = "上次任务中断，请在连接设置中查看日志。"
         }
         if wasActive && !running {
+            errorsFirst = false
             discover()
         }
     }
-    func arguments(start: Bool, errorsFirst: Bool = false) -> [String]? {
+    func arguments(start: Bool) -> [String]? {
         if !start { return ["stop"] }
         guard let count = number(workers), canStart else { return nil }
         var args = ["start", "--workspace", selected, "--workers", String(count),
@@ -723,8 +739,8 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         if mode == .fixed, let n = number(batches) { args += ["--blocks", String(n)] }
         return args
     }
-    func act(start: Bool, errorsFirst: Bool = false) {
-        guard !busy, active != start, let args = arguments(start: start, errorsFirst: errorsFirst) else { return }
+    func act(start: Bool) {
+        guard !busy, active != start, let args = arguments(start: start) else { return }
         if start { remember() }
         busy = true
         notice = start ? "正在启动…" : "正在停止领取…"
@@ -735,6 +751,8 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                 self.busy = false
                 self.notice = error ?? ""
                 self.refresh()
+                // A short run may finish before the first status poll.
+                if start && error == nil && !self.active { self.errorsFirst = false }
                 if error != nil || (start && !self.active) { self.discover() }
             }
         }
@@ -894,7 +912,6 @@ private struct StatusStrip: View {
 }
 
 private struct ProgressSummary: View {
-    @ObservedObject var model: Controller
     let workspace: Workspace
 
     private func metric(_ title: String, _ count: Int, _ color: Color) -> some View {
@@ -940,23 +957,6 @@ private struct ProgressSummary: View {
                 metric("待领取", workspace.pending, Brand.pending)
                 Brand.line.frame(width: 1, height: 33)
                 metric("异常", workspace.errors, Signal.red.mark)
-                    .padding(.trailing, 30)
-                    .frame(maxWidth: .infinity)
-                    .overlay(alignment: .trailing) {
-                        Button { model.act(start: true, errorsFirst: true) } label: {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Brand.accent)
-                                .frame(width: 26, height: 26)
-                                .background(Brand.selector, in: Circle())
-                                .overlay(Circle().strokeBorder(Brand.outline))
-                                .frame(width: 32, height: 36).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain).disabled(!model.canStart)
-                        .accessibilityLabel("处理异常块")
-                        .accessibilityHint(model.errorActionHelp)
-                        .help(model.errorActionHelp)
-                    }
             }.padding(.top, 16)
         }.monospacedDigit()
     }
@@ -1122,7 +1122,7 @@ private struct Panel: View {
         VStack(spacing: 10) {
             workspaceSelector
             if model.connected, let workspace = model.current {
-                ProgressSummary(model: model, workspace: workspace)
+                ProgressSummary(workspace: workspace)
             } else {
                 emptyProgress
             }
@@ -1191,10 +1191,18 @@ private struct Panel: View {
                 HStack(spacing: 10) {
                     Text("本机任务").font(.system(size: 16, weight: .semibold))
                     Spacer()
-                    Text("并行 Agent 数").font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.muted)
-                    NumberBox(value: $model.workers, name: "并行 Agent 数",
-                              invalid: model.number(model.workers) == nil, locked: model.frozen)
-                }.frame(height: 30).help("每个 Agent 同时处理 1 块")
+                    Toggle("异常", isOn: $model.errorsFirst)
+                        .toggleStyle(.checkbox).font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(model.errorsFirst ? Brand.accent : Brand.muted)
+                        .fixedSize().disabled(model.frozen)
+                        .help(model.priorityHelp).accessibilityHint(model.priorityHelp)
+                    Spacer()
+                    HStack(spacing: 10) {
+                        Text("并行 Agent 数").font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.muted)
+                        NumberBox(value: $model.workers, name: "并行 Agent 数",
+                                  invalid: model.number(model.workers) == nil, locked: model.frozen)
+                    }.help("每个 Agent 同时处理 1 块")
+                }.frame(height: 30)
                 HStack(spacing: 0) {
                     ForEach(ClaimMode.allCases, id: \.self) { choice in modeButton(choice) }
                 }
@@ -1217,7 +1225,7 @@ private struct Panel: View {
                 Button { model.act(start: true) } label: {
                     Label("开始标注", systemImage: "play.fill")
                 }.buttonStyle(ActionStyle(primary: true)).disabled(!model.canStart)
-                    .help("开始标注，跳过标红的异常块")
+                    .help(model.errorsFirst ? model.prioritySummary : "开始标注，跳过标红的异常块")
             }
             Button { model.act(start: false) } label: {
                 Label("停止领取", systemImage: "stop.fill")
@@ -1391,6 +1399,7 @@ private struct Panel: View {
                 if dest.contains("expired") { model.deadline = Date().addingTimeInterval(-3600) }
             }
             precondition(model.arguments(start:false) == ["stop"])
+            model.errorsFirst = dest.contains("priority") || dest.contains("errorsrun")
             if dest.contains("run") || dest.contains("stop") || dest.contains("wait") {
                 model.active = true
                 model.phase = .running
@@ -1471,7 +1480,7 @@ private struct Panel: View {
             if dest.contains("badcount") { model.batches = "0" }
             if dest.contains("invalid") { model.workers = "0" }
             if dest.contains("update") {
-                model.pendingUpdate = UpdatePlan(current:"2.2.1",latest:"2.2.2",ticket:"demo",notes:"",app:true)
+                model.pendingUpdate = UpdatePlan(current:"2.2.2",latest:"2.2.3",ticket:"demo",notes:"",app:true)
             }
             window.appearance = NSAppearance(named: dest.contains("dark") ? .darkAqua : .aqua)
             if setupOnly { window.setContentSize(host.fittingSize) }
