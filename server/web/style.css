@@ -1,0 +1,125 @@
+:root {
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: #192e3c;
+  background: #f5f7f8;
+  --text: #596e7b;
+  --line: #e1e8eb;
+  --green: #086c5a;
+}
+* {box-sizing: border-box}
+[hidden] {display: none !important}
+body, h1, h2 {margin: 0}
+.wrap {width: min(1080px, 92%); margin: auto}
+header {background: white; border-bottom: 1px solid var(--line)}
+.nav, .brand, .tools, .row, .grid-header, #filters, #filters button,
+.device, .measure {display: flex; align-items: center}
+.nav, .row, .device, .grid-header {justify-content: space-between}
+.nav {height: 70px}
+.brand {gap: 11px; font-size: 16px; font-weight: 550}
+.brand b {font: 750 21px Arial; letter-spacing: -.5px}
+.brand span {border-left: 1px solid #d2dbde; padding-left: 13px}
+button, select {
+  cursor: pointer; color: inherit; font: inherit;
+  background: white; border: 1px solid #d8e1e5; border-radius: 8px;
+}
+button:hover, select:hover {border-color: #9eafb6}
+button:focus-visible, select:focus-visible {outline: 2px solid #105cae; outline-offset: 2px}
+.tools {gap: 10px; color: var(--text)}
+select {height: 35px; padding: 0 30px 0 12px; max-width: 40vw; color: #203746; font-weight: 550}
+#refresh {display: grid; place-items: center; width: 35px; height: 35px}
+@keyframes spin {to {transform: rotate(360deg)}}
+@media (prefers-reduced-motion: no-preference) {#refresh.busy svg {animation: spin .9s linear infinite}}
+main.wrap {padding: 28px 0 38px}
+.card {
+  background: white; border: 1px solid var(--line); border-radius: 16px;
+  padding: 24px 28px; box-shadow: 0 2px 3px #142a3003;
+}
+h1, h2 {font-size: 17px; font-weight: 600; color: #1b3441}
+.overview {display: grid; gap: 18px; grid-template-columns: minmax(0, 2.05fr) minmax(290px, 1fr)}
+.progress {display: flex; flex-direction: column; justify-content: space-between; min-height: 184px}
+.measure {gap: 18px; align-items: baseline; color: var(--text); font-size: 16px}
+#pct {font: 650 46px/1.2 -apple-system, BlinkMacSystemFont, Arial; letter-spacing: -1.8px; color: #123e38}
+#bar {height: 12px; border-radius: 6px; overflow: hidden; display: flex; gap: 2px; background: #f2f5f6}
+#bar i {background: var(--c)}
+.done {--c: #219e82}
+.running {--c: #4884d6}
+.pending {--c: #d8e1e7}
+.error {--c: #e78249}
+.equipment {position: relative; min-width: 0}
+#online {font-weight: 650; font-size: 18px; color: var(--green)}
+#devices {max-height: 109px; overflow-y: auto; margin-top: 8px}
+.device {gap: 12px; padding: 7px 0; line-height: 21px; font-size: 14px}
+.device + .device {border-top: 1px solid #eff2f3}
+.device .code {color: #344e5d; text-overflow: ellipsis; white-space: nowrap; overflow: hidden}
+.device b {font-weight: 550; white-space: nowrap; color: var(--green)}
+.monitor {display: none; width: 88px; color: #b9d2cc; position: absolute; right: 30px; bottom: 28px}
+.empty .monitor {display: block}
+.empty .row {display: block}
+.empty #online {display: block; color: #123e38; margin-top: 24px; font-size: 34px; font-weight: 600}
+.gridcard {margin-top: 18px; position: relative; padding-bottom: 28px}
+.grid-header {gap: 16px; margin-bottom: 21px; flex-wrap: wrap}
+#filters {gap: 5px; flex-wrap: wrap}
+#filters button {
+  gap: 7px; border: 1px solid transparent; font-size: 14px;
+  border-radius: 8px; padding: 7px 11px; color: var(--text);
+}
+#filters .dot {width: 10px; height: 10px; border-radius: 3px; background: var(--c)}
+#filters b {font-weight: 650; color: #1b3541}
+#filters button:hover {background: #f4f7f8}
+#filters button[aria-pressed=true] {background: #e6f4f0; color: #096553; font-weight: 600}
+#filters button[aria-pressed=true] b {color: inherit}
+#blocks {display: grid; grid-template-columns: repeat(31, minmax(0, 1fr)); gap: 5px}
+#blocks button {aspect-ratio: 1.42; padding: 0; border: none; background: var(--c); border-radius: 4px}
+#blocks .faded {opacity: .13}
+#blocks button:hover, #blocks button.selected, #blocks button:focus-visible {
+  opacity: 1; outline: 2px solid #223d50; outline-offset: 1px;
+}
+#info {
+  pointer-events: none; position: absolute; transform: translate(-50%, calc(-100% - 7px));
+  border-radius: 7px; padding: 6px 10px; font-size: 13px; white-space: nowrap;
+  background: #152f3e; color: white; box-shadow: 0 2px 10px #20354425;
+}
+#error {background: #fff2dc; padding: 12px; border-radius: 8px; margin-bottom: 16px}
+@media (max-width: 900px) {
+  .card {padding: 20px}
+  .overview {grid-template-columns: minmax(0, 1.65fr) minmax(245px, 1fr)}
+  .measure {gap: 10px; font-size: 14px}
+  #pct {font-size: 40px}
+  #blocks {gap: 4px}
+  #blocks button {aspect-ratio: 1.1; border-radius: 3px}
+  #filters {gap: 2px}
+  #filters button {padding: 6px 8px; font-size: 13px}
+  .grid-header {gap: 10px; margin-bottom: 16px}
+}
+@media (max-width: 690px) {
+  .nav {height: 58px}
+  .brand {gap: 7px}
+  .brand b {font-size: 19px}
+  .brand img {width: 30px; height: 30px}
+  .brand span {font-size: 14px; padding-left: 8px}
+  .tools {gap: 7px}
+  .tools label {display: none}
+  select {padding: 0 12px 0 8px; max-width: 29vw}
+  .overview {grid-template-columns: 1fr; gap: 12px}
+  .card {border-radius: 13px; padding: 16px}
+  .progress {min-height: 142px}
+  main.wrap {padding: 16px 0 24px}
+  h1, h2 {font-size: 16px}
+  .empty .row {display: flex}
+  .empty #online {margin: 0; font-size: 18px; color: var(--green)}
+  .empty .monitor, .empty #devices {display: none}
+  .gridcard {margin-top: 12px}
+  #filters {width: 100%; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px}
+  #filters button {font-size: 12px; padding: 5px 0; gap: 2px; flex-wrap: wrap; justify-content: center}
+  #filters .dot {width: 7px; height: 7px; border-radius: 2px}
+  #filters b {width: 100%; font-size: 14px}
+  #blocks {gap: 3px; grid-template-columns: repeat(20, minmax(0, 1fr))}
+  #blocks button {aspect-ratio: 1; border-radius: 2px}
+}
+@media (max-width: 360px) {
+  .brand span {display: none}
+  #filters button {font-size: 11px}
+  #pct {font-size: 34px}
+  .measure {gap: 8px; font-size: 13px}
+}

@@ -1,4 +1,4 @@
-"""Shared paths. Workspace names always denote a single directory below data/."""
+"""Read-only program resources and per-user scheduler state are separate."""
 import hashlib
 import json
 import os
@@ -6,6 +6,10 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# CLI checkouts remain isolated. The signed application is read-only, including during updates.
+BUNDLED = ROOT.name == "client" and ROOT.parent.name == "Resources" and ROOT.parents[1].name == "Contents"
+HOME = Path.home() / "Library/Application Support/AI4S-Paper-Labeling" if BUNDLED else ROOT
+LOCAL = HOME / ".local"
 CONFIG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 YEAR = CONFIG["year"]  # Default and location of the original ledger.
 SIZE = CONFIG["batch_size"]

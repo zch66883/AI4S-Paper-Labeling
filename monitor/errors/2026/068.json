@@ -1,9 +1,0 @@
-{
-  "count": 500,
-  "device": "node-00829967",
-  "claim": "a7190ac2356d428ea92ea9d304ef087c",
-  "started": 1798180753,
-  "ended": 1798181195,
-  "status": "error",
-  "reason": "sync_error"
-}

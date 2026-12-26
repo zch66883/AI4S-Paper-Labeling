@@ -14,16 +14,13 @@ import time
 import threading
 from pathlib import Path
 
-from claim import finish, owned, reserve, heartbeat, HEARTBEAT
-from common import CONFIG, ROOT, YEAR, dump, manifest, require, save, state_path
-from monitor import inspect, render
-from sync import NetworkError, NetworkTimeout, Repo
+from common import CONFIG, LOCAL, YEAR, dump, require, save
+from dbclient import Database, NetworkError, NetworkTimeout, entries, listing
 from validate import annotate, inputs
 
-LOCAL = ROOT / ".local"
 LOCK = LOCAL / "scheduler.lock"
 INFO = LOCAL / "scheduler.json"
-MAINTENANCE_CHECK = 3600
+HEARTBEAT = CONFIG["heartbeat_seconds"]
 
 
 def acquire(handle):
@@ -57,6 +54,16 @@ def codex_executable():
                 break
     require(cli, "找不到 Codex CLI")
     return str(Path(cli).absolute())
+
+
+def check_login(exe):
+    # Confirm local CLI authentication before booking any work. Do not log account output.
+    try:
+        auth = subprocess.run([exe, "login", "status"], timeout=12, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Codex 登录检查超时，请在终端运行 codex login status。") from None
+    require(auth.returncode == 0, "请先在终端运行 codex login 登录，再开始标注。")
 
 
 def quota_error(events, stderr):
@@ -169,19 +176,19 @@ def run_cli(exe, prompt, folder, attempt, abort, report):
     return answer
 
 
-def session(exe, ticket, repo, raw, abort):
+def session(exe, ticket, service, raw, abort):
     start = time.monotonic()
     rep = dict(ticket=ticket, usage={}, calls=0)
     try:
         if abort():
             raise SessionError(abort())
+        require(re.fullmatch("[a-f0-9]{32}", ticket["claim"]), "领取号格式无效")
         folder = LOCAL / ticket["claim"]
         folder.mkdir(parents=True, exist_ok=False, mode=0o700)
-        save(folder / "ticket.json", dump(dict(workspace=repo.name, **ticket)))
+        save(folder / "ticket.json", dump(dict(workspace=service.name, **ticket)))
         b = ticket["batch"]
         require(raw is not None, "领取已失效")
-        rows = inputs(b, repo.m, raw)
-        rep["ids"] = [i for i, _ in rows]
+        rows = inputs(b, service.m, raw)
 
         def call(prompt):
             return run_cli(exe, prompt, folder, rep["calls"]+1, abort, rep)
@@ -217,163 +224,180 @@ def cleanup_receipts(ticket, workspace):
         return False
 
 
-def schedule(repo, args, exe):
+class Slot:
+    """An expired ticket stops its own model, not the whole machine."""
+    def __init__(self, ticket, abort):
+        self.ticket = ticket
+        self.abort = abort
+        self.lost = threading.Event()
+
+    def __call__(self):
+        return self.abort() or ("stale" if self.lost.is_set() else "")
+
+    def set(self, reason):
+        self.abort.set(reason)
+
+
+def schedule(service, args, exe):
     stop = LOCAL / ("STOP-" + args.device)
     abort = Abort(args.owner_pid)
     halt = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: abort.set("interrupted"))
-    issued = completed = failed = 0
+    issued = completed = failed = requeued = 0
     pending = {}
-    unconfirmed = []
+    active = {}
     exhausted = False
     reason = ""
+    next_beat = time.monotonic() + HEARTBEAT
 
     def blocked():
         return halt.is_set() or stop.exists() or bool(abort())
 
     def update(phase):
         save(LOCAL / "run-state.json", dump(dict(
-            pid=os.getpid(), workspace=repo.name, phase=phase, issued=issued,
-            completed=completed, failed=failed, reason=reason)))
-
-    next_beat = time.monotonic() + HEARTBEAT
-    next_check = time.monotonic() + MAINTENANCE_CHECK
-    draining_cache = False
+            pid=os.getpid(), workspace=service.name, phase=phase, issued=issued,
+            completed=completed, failed=failed, requeued=requeued, reason=reason)))
 
     def network_state(waiting):
         nonlocal next_beat
         if waiting:
-            print("同步中断，暂停领取，最多等待 5 分钟。", flush=True)
+            print("连接中断，暂停领取，最多等待 5 分钟。", flush=True)
             update("waiting")
         else:
-            print("同步连接已恢复，继续调度。", flush=True)
-            next_beat = 0  # Renew outstanding valid claims before the next refill.
+            print("已恢复连接。", flush=True)
+            next_beat = 0
             update("draining" if blocked() else "running")
 
-    repo.on_wait = network_state
-    repo.cancel_wait = lambda: bool(abort()) or (stop.exists() and not pending and not unconfirmed)
+    def renew_if_due():
+        nonlocal next_beat
+        if not active or abort() or time.monotonic() < next_beat:
+            return
+        slots = [slot for slot in active.values() if not slot.lost.is_set()]
+        if slots:
+            renewed = service.heartbeat(slot.ticket for slot in slots)["renewed"]
+            for slot in slots:
+                if slot.ticket["batch"] not in renewed:
+                    slot.lost.set()
+        next_beat = time.monotonic() + HEARTBEAT
 
-    def download(tickets):
-        # The coordinator alone performs network operations. After reconnecting,
-        # reload the ledger before downloading any inputs or starting a model.
-        base, current = repo.snapshot()
-        blocks = {}
-        for t in tickets:
-            b = t["batch"]
-            cur = current["tasks"][b]
-            if owned(t, cur) and cur["until"] > time.time() and not abort():
-                blocks[b] = repo.load_batch(base, b)
-        return [blocks.get(t["batch"]) if current["tasks"][t["batch"]].get("until", 0) > time.time()
-                else None for t in tickets]
+    def enter():
+        service.on_wait = network_state
+        # An unanswered reservation may already be committed. Recover it even after Stop.
+        service.cancel_wait = lambda: bool(abort())
+        state = service.snapshot()
+        # A red block is eligible only with its original claim. A newly red claim
+        # cannot re-enter the queue on this run, even if another device reported it.
+        retry = {b:t["claim"] for b,t in state["tasks"].items() if t["status"] == "error"}
+        target = None
+        if args.replace_block is not None:
+            old = state["tasks"].get(args.replace_block)
+            require(old and old["status"] == "done", "请指定一个已完成块的编号")
+            target = (args.replace_block, old["claim"])
+        return retry, target
 
-    def execute(t, raw):
-        report = session(exe, t, repo, raw, abort)
-        if report.get("error") and not report.get("batch_only"):
+    def execute(slot, raw):
+        report = session(exe, slot.ticket, service, raw, slot)
+        if report.get("error") and not report.get("batch_only") and not slot.lost.is_set():
             halt.set()
         return report
 
     update("running")
-    eligible = {}
-    replacement = None
+    remaining = []
+    unresolved = set()
     with jobs.ThreadPoolExecutor(max_workers=args.workers) as pool:
         try:
-            if args.replace_block is not None and not blocked():
-                _, state = repo.recover(repo.snapshot)
-                previous = state["tasks"].get(args.replace_block)
-                require(previous and previous["status"] == "done", "请指定一个已完成块的编号")
-                replacement = (args.replace_block, previous["claim"])
-            if args.retry_errors and not blocked():
-                heartbeat(repo)
-                _, state = repo.recover(repo.snapshot)
-                eligible = {b: t["claim"] for b,t in state["tasks"].items() if t["status"] == "error"}
+            eligible, replacement = enter()
+            assigned = entries()
+            if not replacement and len(assigned) > 1 and not blocked():
+                spaces = service.recover(lambda timeout: listing(min(8,timeout)))
+                order = [s["name"] for s in spaces if s["name"] in assigned and not s.get("issue")]
+                if service.name in order:
+                    start = order.index(service.name)
+                    remaining = order[start+1:] + order[:start]
 
             while True:
-                if pending and time.monotonic() >= next_beat and not abort():
-                    heartbeat(repo, list(pending.values()))
-                    next_beat = time.monotonic() + HEARTBEAT
+                renew_if_due()
                 slots = args.workers - len(pending)
                 if args.blocks is not None:
                     slots = min(slots, args.blocks-issued)
-                if not blocked() and not exhausted and slots > 0 and time.monotonic() >= next_check:
-                    # Long runs get an idle window. Finish and renew all current
-                    # claims first, never hold a lease over maintenance.
-                    if not draining_cache:
-                        try:
-                            draining_cache = repo.cache.due()
-                        except OSError:
-                            draining_cache = False
-                    if draining_cache and pending:
-                        slots = 0
-                    else:
-                        if draining_cache:
-                            update("maintenance")
-                            repo.maintain()
-                            update("running")
-                            draining_cache = False
-                        next_check = time.monotonic() + MAINTENANCE_CHECK
                 if not blocked() and not exhausted and slots > 0:
-                    tickets = reserve(repo, args.device, slots, cancelled=blocked, eligible=eligible,
-                                      replacement=replacement)
+                    tickets = service.reserve(slots, blocked, eligible, replacement)
                     if not tickets:
                         exhausted = True
                     else:
-                        unconfirmed = tickets
-                        blocks = repo.recover(lambda: download(tickets))
-                        for t, raw in zip(tickets, blocks):
-                            b = t["batch"]
-                            print(f"{repo.name}/{b}  已领取 {t['count']} 篇", flush=True)
-                            pending[pool.submit(execute, t, raw)] = t
-                            issued += 1
-                        del blocks, raw
-                        unconfirmed = []
+                        issued += len(tickets)
+                        for t in tickets:
+                            active[t["claim"]] = Slot(t, abort)
                         update("running")
+                        for t in tickets:
+                            slot = active[t["claim"]]
+                            renew_if_due()
+                            raw = None if slot() else service.download(t)
+                            renew_if_due()
+                            if raw is None and not abort():
+                                slot.lost.set()
+                            print(f"{service.name}/{t['batch']}  已领取", flush=True)
+                            pending[pool.submit(execute, slot, raw)] = slot
+                            del raw
                 if not pending:
+                    if exhausted and remaining and not blocked() and (args.blocks is None or issued < args.blocks):
+                        service = Database(remaining.pop(0))
+                        update("running")
+                        print(f"继续领取工作区 {service.name}", flush=True)
+                        eligible, replacement = enter()
+                        exhausted = False
+                        next_beat = time.monotonic() + HEARTBEAT
+                        continue
                     break
                 ready, _ = jobs.wait(pending, timeout=max(.2, next_beat-time.monotonic()),
                                      return_when=jobs.FIRST_COMPLETED)
                 if not ready:
                     continue
-                if len(ready) < len(pending) and not abort():
-                    time.sleep(.3)
-                reports = [f.result() for f in pending if f.done()]
-                outcome = finish(repo, reports, abort)
-                for report in reports:
-                    b = report["ticket"]["batch"]
-                    status = outcome[b]
-                    print(f"{repo.name}/{b}  {status}  {abort() or report.get('error','')}", flush=True)
+                for future in list(pending):
+                    if not future.done():
+                        continue
+                    slot = pending[future]
+                    report = future.result()
+                    t = slot.ticket
+                    renew_if_due()
+                    status = "stale" if slot.lost.is_set() else service.finish(report, abort())
+                    del pending[future], active[t["claim"]]
+                    # A completion can unlock the retry queue, including our own first failure.
+                    exhausted = False
+                    print(f"{service.name}/{t['batch']}  {status}  {abort() or report.get('error','')}", flush=True)
+                    key = (service.name, t["batch"])
+                    unresolved.discard(key)
                     if status == "done":
                         completed += 1
-                        if not cleanup_receipts(report["ticket"], repo.name):
-                            print(f"{repo.name}/{b}  已提交，请检查本机回执目录", flush=True)
+                        if not cleanup_receipts(t, service.name):
+                            print(f"{service.name}/{t['batch']}  已提交，请检查本机回执目录", flush=True)
                     else:
-                        failed += 1
-                        if report.get("error") and not report.get("batch_only"):
+                        if status == "pending":
+                            requeued += 1
+                            unresolved.add(key)
+                        else:
+                            failed += 1
+                        if status != "stale" and report.get("error") and not report.get("batch_only"):
                             halt.set()
                             reason = "error"
-                settled = {r["ticket"]["claim"] for r in reports}
-                pending = {f:t for f,t in pending.items() if t["claim"] not in settled}
-                del reports, report, ready
-                update("draining" if blocked() else "running")
+                    update("draining" if blocked() else "running")
+                del ready, future, report
         except (NetworkTimeout, NetworkError) as exc:
-            # No second wait or late replay after the recovery window. The
-            # remote sweep will expire any unresolved leases.
-            if not abort() and not (stop.exists() and not pending and not unconfirmed):
+            if not abort():
                 abort.set("network_timeout")
                 print(str(exc), flush=True)
-            failed += len(pending)
+            failed += len(active)
         except BaseException:
             abort.set("sync_error")
-            # Try to release confirmed claims. On a broken network, lease expiry
-            # handles them without ever submitting a partial answer.
-            unsettled = {t["claim"]: t for t in [*pending.values(), *unconfirmed]}
-            if unsettled:
-                try:
-                    finish(repo, [dict(ticket=t) for t in unsettled.values()], abort)
-                except Exception:
-                    pass
+            for slot in active.values():
+                if not slot.lost.is_set():
+                    try:
+                        service.finish(dict(ticket=slot.ticket), abort())
+                    except Exception:
+                        pass
             reason = abort()
-            failed += len(pending)
+            failed += len(active)
             update("finished")
             raise
     if abort():
@@ -381,17 +405,16 @@ def schedule(repo, args, exe):
     if not reason:
         reason = "stopped" if blocked() else ("empty" if exhausted else "limit")
     update("finished")
-    print(f"本机共领取 {issued} 块，完成 {completed} 块，未计入 {failed} 块。")
-    return int(failed > 0 or bool(abort()))
+    print(f"本机共领取 {issued} 块，完成 {completed} 块，首次失败回队 {requeued} 次，未完成 {failed} 块。")
+    return int(failed > 0 or bool(abort()) or bool(reason == "error") or (reason == "limit" and bool(unresolved)))
 
 
 def main():
-    p = argparse.ArgumentParser(description="默认只读预览本地工作区")
-    p.add_argument("--workspace", default=YEAR)
+    p = argparse.ArgumentParser(description="默认只读查询服务器工作区")
+    p.add_argument("--workspace", default=YEAR, help="起始工作区，自动接续后续工作区")
     p.add_argument("--workers", type=int, default=CONFIG["default_workers"])
     p.add_argument("--device", help="设备代号")
     p.add_argument("--owner-pid", type=int, help=argparse.SUPPRESS)
-    p.add_argument("--retry-errors", action="store_true", help="正常任务后允许处理启动时已有的异常块")
     stop = p.add_mutually_exclusive_group()
     stop.add_argument("--blocks", type=int, help="本机本次合计领取上限")
     stop.add_argument("--until-empty", action="store_true")
@@ -399,24 +422,18 @@ def main():
     p.add_argument("--execute", action="store_true")
     a = p.parse_args()
     if a.replace_block is not None:
-        require(not a.retry_errors and re.fullmatch("[0-9]{3,}", a.replace_block),
+        require(re.fullmatch("[0-9]{3,}", a.replace_block),
                 "请单独指定已完成块的完整编号，例如 037")
         a.blocks = a.workers = 1
     require(a.workers > 0 and (a.blocks is None or a.blocks > 0), "并行数和指定块数须为正整数")
     if not a.execute:
-        m = manifest(a.workspace)
-        state = json.loads((ROOT / state_path(a.workspace)).read_bytes())
-        inspect(state, m)
-        print("本地预览，未联网、未领取、未调用模型。")
+        space = next((w for w in listing() if w["name"] == a.workspace), None)
+        require(space, "未找到该工作区")
         print(a.workspace, CONFIG["model"], CONFIG["effort"], "并发上限", a.workers)
-        if a.replace_block is not None:
-            print("仅重标已完成块", a.replace_block)
-        else:
-            print("允许处理已有异常块" if a.retry_errors else "仅待领取块")
-            print("持续领取" if a.blocks is None else f"最多领取 {a.blocks} 块")
-        print(render(state))
+        print(f"已完成 {space['done']} / {space['blocks']} 块，异常 {space['errors']} 块。")
         return 0
-    require(a.device and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", a.device), "请指定有效设备代号")
+    service = Database(a.workspace, a.device)
+    a.device = service.device
     require(a.owner_pid is None or a.owner_pid > 1, "应用进程号无效")
     require(CONFIG["model"] == "gpt-6.3-astra" and CONFIG["effort"] == "low", "请核实模型配置")
     exe = codex_executable()
@@ -424,12 +441,12 @@ def main():
     foreground = "AI4S_SCHEDULER_FD" not in os.environ
     with scheduler_lock() as lock:
         require(acquire(lock), "本目录已有调度器，未重复领取")
-        with Repo(a.workspace) as repo:
-            if foreground:
-                (LOCAL / ("STOP-" + a.device)).unlink(missing_ok=True)
-                save(INFO, dump(dict(device=a.device, workers=a.workers, batches=a.blocks,
-                                     pid=os.getpid(), workspace=a.workspace, retry=a.retry_errors)))
-            return schedule(repo, a, exe)
+        if foreground:
+            check_login(exe)
+            (LOCAL / ("STOP-" + a.device)).unlink(missing_ok=True)
+            save(INFO, dump(dict(device=a.device, workers=a.workers, batches=a.blocks,
+                                 pid=os.getpid(), workspace=a.workspace)))
+        return schedule(service, a, exe)
 
 
 if __name__ == "__main__":

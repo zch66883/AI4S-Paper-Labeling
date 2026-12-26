@@ -10,3 +10,20 @@ __pycache__/
 .venv/
 
 /AI4S 论文标注.app/
+
+# Private workspaces, device provisioning, database volumes and local builds
+/data/
+/results/
+/monitor/
+database.json
+*.device.json
+secrets/
+database/
+backups/
+*.dump
+*.tar.gz
+*.zip
+wheels/
+
+access/
+device_ed25519*

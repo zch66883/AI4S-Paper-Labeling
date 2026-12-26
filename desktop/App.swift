@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Foundation
+import UniformTypeIdentifiers
 
 private struct Scheduler: Decodable {
     let pid: Int32
@@ -8,11 +9,12 @@ private struct Scheduler: Decodable {
     let workers: Int
     let batches: Int?
     let workspace: String
-    let retry: Bool
 }
 private struct Progress: Decodable {
     let pid: Int32
     let phase: String
+    let workspace: String?
+    let requeued: Int?
     let issued, completed, failed: Int
     let reason: String
 }
@@ -22,48 +24,41 @@ private func read<T: Decodable>(_ file: URL) -> T? {
     return try? JSONDecoder().decode(T.self, from: data)
 }
 
-private func validProject(_ url: URL) -> Bool {
-    ["scripts/worker.py", "config.json", "scripts/monitor.py", ".git"].allSatisfy {
-        FileManager.default.fileExists(atPath: url.appendingPathComponent($0).path)
-    }
+private func projectRoot() -> URL? {
+    let fm = FileManager.default
+    guard let resources = Bundle.main.resourceURL,
+          let home = try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                 appropriateFor: nil, create: true) else { return nil }
+    let client = resources.appendingPathComponent("client")
+    guard ["scripts/worker.py", "scripts/portal.py", "scripts/dbclient.py", "config.json"].allSatisfy({
+        fm.fileExists(atPath: client.appendingPathComponent($0).path)
+    }) else { return nil }
+    let root = home.appendingPathComponent("AI4S-Paper-Labeling")
+    do {
+        try fm.createDirectory(at:root.appendingPathComponent(".local"), withIntermediateDirectories:true,
+                               attributes:[.posixPermissions:0o700])
+        return root
+    } catch { return nil }
 }
 
-private func projectRoot() -> URL? {
-    let folder = Bundle.main.bundleURL.deletingLastPathComponent()
-    var paths = [folder, folder.appendingPathComponent("AI4S-Paper-Labeling")]
-    if let prior = UserDefaults.standard.url(forKey: "folder") { paths.append(prior) }
-    if let url = paths.first(where: validProject) { return url }
-    let picker = NSOpenPanel()
-    picker.title = "选择 AI4S-Paper-Labeling 项目文件夹"
-    picker.message = "选择用 Git 克隆的项目文件夹。"
-    picker.canChooseDirectories = true
-    picker.canChooseFiles = false
-    picker.allowsMultipleSelection = false
-    while picker.runModal() == .OK {
-        if let url = picker.url, validProject(url) {
-            UserDefaults.standard.set(url, forKey: "folder")
-            return url
-        }
-        picker.message = "未找到 .git、scripts 或 config.json。请选择项目根目录。"
-    }
-    return nil
-}
 
 private enum Phase: String {
-    case ready = "待启动", running = "运行中", waiting = "等待同步", finishing = "正在停止", stopped = "已停止"
+    case ready = "就绪", running = "运行中", waiting = "等待重连", finishing = "收尾中", stopped = "已停止"
     case done = "已结束", quota = "额度用尽", error = "运行异常", missing = "未连接"
     var tint: Color {
         switch self {
         case .ready, .running, .done: return Brand.accent
-        case .quota, .missing, .waiting: return Brand.warning
-        case .error, .finishing: return Brand.danger
+        case .quota, .waiting: return Brand.warning
+        case .missing: return Brand.muted
+        case .error: return Brand.danger
+        case .finishing: return Brand.warning
         case .stopped: return Brand.muted
         }
     }
 }
 
 private enum Brand {
-    static let size = NSSize(width: 486, height: 511)
+    static let size = NSSize(width: 508, height: 590)
     static func adaptive(_ light: Int, _ dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let value = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
@@ -80,20 +75,22 @@ private enum Brand {
     static let line = adaptive(0xDFE6F0, 0x374354)
     static let track = adaptive(0xE4ECF8, 0x344560)
     static let warning = adaptive(0xA95A06, 0xFFBA61)
+    static let success = adaptive(0x087F61, 0x50DBB3)
     static let danger = adaptive(0xBF343D, 0xFF9196)
 }
 
 private struct Workspace: Decodable, Identifiable {
     let name: String
-    let blocks, count, completed, done, errors, running, size: Int
-    let issue: String?
+    let blocks, done, errors, running: Int
+    var device: String? = nil
     var id: String { name }
-    var ratio: Double { count > 0 ? Double(completed) / Double(count) : 0 }
+    var ratio: Double { blocks > 0 ? Double(done) / Double(blocks) : 0 }
+    var pending: Int { max(0, blocks - running - done - errors) }
 }
 
 private struct UpdatePlan: Decodable {
     let current, latest, ticket, notes: String
-    let app, project: Bool
+    let app: Bool
 }
 private struct UpdateDialog: Identifiable {
     let id = UUID()
@@ -101,8 +98,11 @@ private struct UpdateDialog: Identifiable {
     var plan: UpdatePlan? = nil
 }
 private struct Installed: Decodable { let restart: Bool }
+private struct DeviceKey: Decodable { let key: String }
+private struct Imported: Decodable { let imported: [String] }
 
 private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+private let boardURL = URL(string: "http://127.0.0.1:18080/")!
 
 private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: UpdatePlan? = nil) -> (T?, String?) {
     guard let helper = Bundle.main.url(forResource: "updater", withExtension: "py") else {
@@ -120,7 +120,6 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var workers: String
     @Published var batches: String
     @Published var continuous: Bool
-    @Published var retry = false
     @Published var phase: Phase = .missing
     @Published var message = ""
     @Published var busy = false
@@ -133,82 +132,183 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var selected = ""
     @Published var fetching = false
     @Published var connectionError = ""
+    @Published var showSetup = false
+    @Published var configuring = false
+    @Published var setupMessage = ""
+    @Published var setupFailed = false
+    @Published var pendingUpdate: UpdatePlan?
+    @Published var updateNote = ""
+    @Published var automatic: Bool {
+        didSet {
+            defaults.set(automatic, forKey: "autoInstall")
+            if !automatic { pendingUpdate = nil }
+            updateNote = ""
+            nextCheck = .distantPast
+        }
+    }
     private var lastQuery = Date.distantPast
+    private var nextCheck = Date.distantPast
     fileprivate var lastRunWorkspace: String?
-    var frozen: Bool { busy || active || installing }
+    fileprivate var startWorkspace: String?
+    var frozen: Bool { busy || active || installing || configuring }
+    var idleForUpdate: Bool { !frozen && !fetching && !checking && !showSetup && updateDialog == nil }
     var current: Workspace? { workspaces.first { $0.name == selected } }
-    var connected: Bool { current != nil && connectionError.isEmpty }
-    var canStart: Bool { !frozen && !checking && !fetching && connected && validation == nil }
+    var connected: Bool { current?.device != nil && connectionError.isEmpty && !(active && phase == .waiting) }
+    var canStart: Bool { !frozen && !fetching && connected && validation == nil }
+    var route: [String] {
+        let names = workspaces.map { $0.name }
+        let start = active ? (startWorkspace ?? selected) : selected
+        guard let index = names.firstIndex(of:start) else { return [] }
+        let order = Array(names[index...]) + Array(names[..<index])
+        if active, let running = lastRunWorkspace, let next = order.firstIndex(of:running) {
+            return Array(order[next...])
+        }
+        return order
+    }
+    var needsSetup: Bool { !active && !busy && !connected }
+    var local: URL { folder.appendingPathComponent(".local") }
     init(_ url: URL, defaults: UserDefaults = .standard, load: Bool = true) {
         folder = url
         self.defaults = defaults
         workers = defaults.string(forKey: "workers") ?? "4"
         batches = defaults.string(forKey: "batches") ?? "1"
         continuous = !defaults.bool(forKey: "fixedCount")
+        automatic = (defaults.object(forKey: "autoInstall") as? Bool) ?? true
         selected = defaults.string(forKey: "workspace") ?? ""
         refresh()
         if load { discover() }
     }
-    func checkUpdates() {
-        guard !checking && !installing && !busy else { return }
-        checking = true
+
+    var connectionTitle: String {
+        if connected, let device = current?.device { return "已连接  ·  \(device)" }
+        return "未连接"
+    }
+
+    var updateStatus: String {
+        if installing { return "正在安装更新…" }
+        if let plan = pendingUpdate { return "空闲时更新到 v\(plan.latest)" }
+        if checking { return "正在检查版本…" }
+        return updateNote
+    }
+
+    func deviceAction(_ action: String, path: String? = nil) {
+        guard !busy && !active && !installing && !configuring else { return }
+        configuring = true
+        setupFailed = false
+        setupMessage = action == "public-key" ? "正在读取本机公钥…" : "正在连接并验证设备…"
+        let args = ["scripts/portal.py", action] + (path.map { [$0] } ?? [])
         let root = folder
         DispatchQueue.global(qos: .userInitiated).async {
-            let (plan, error) = updateHelper(UpdatePlan.self, in:root)
+            let (data, error) = callScript(in: root, args: args)
             DispatchQueue.main.async {
-                self.checking = false
-                self.refresh()
-                guard let plan else {
-                    self.updateDialog = UpdateDialog(title:"检查更新失败", text:error ?? "无法读取 GitHub 版本信息，请重试。")
-                    return
+                self.configuring = false
+                if let error {
+                    self.setupFailed = true
+                    self.setupMessage = error
+                } else if action == "public-key", let item = try? JSONDecoder().decode(DeviceKey.self, from:data) {
+                    NSPasteboard.general.clearContents()
+                    let copied = NSPasteboard.general.setString(item.key, forType: .string)
+                    self.setupFailed = !copied
+                    self.setupMessage = copied ? "已复制公钥。请发给管理员，获取这台 Mac 的接入文件。" : "复制失败，请重试。"
+                } else if let info = try? JSONDecoder().decode(Imported.self, from:data) {
+                    self.setupMessage = "已连接 · " + info.imported.joined(separator:"、")
+                    if let ws = info.imported.first { self.selected = ws }
+                    self.discover()
+                } else {
+                    self.setupFailed = true
+                    self.setupMessage = "无法确认接入结果，请刷新。"
                 }
-                self.presentUpdate(plan)
             }
         }
     }
 
-    func presentUpdate(_ plan: UpdatePlan) {
-        guard plan.app || plan.project else {
-            updateDialog = UpdateDialog(title:"已是最新版本", text:"当前版本 v\(plan.current)，项目文件已同步。")
+    func importProfile() {
+        let panel = NSOpenPanel()
+        panel.title = "导入本机接入文件"
+        panel.message = "选择管理员为这台 Mac 签发的 .device.json 文件。"
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url { deviceAction("import", path: url.path) }
+    }
+
+    func checkUpdates(background: Bool = false) {
+        guard !checking && !installing && !busy && !configuring else { return }
+        if background && !automatic { return }
+        checking = true
+        nextCheck = Date().addingTimeInterval(6 * 3600)
+        if !background { pendingUpdate = nil }
+        let root = folder
+        DispatchQueue.global(qos: .utility).async {
+            let (plan, error) = updateHelper(UpdatePlan.self, in:root)
+            DispatchQueue.main.async {
+                self.checking = false
+                self.refresh()
+                if background && !self.automatic { return }
+                guard let plan else {
+                    self.nextCheck = Date().addingTimeInterval(30 * 60)
+                    self.updateNote = "暂时无法检查更新"
+                    if !background {
+                        self.updateDialog = UpdateDialog(title:"检查更新失败", text:error ?? "无法读取 GitHub 版本信息，请重试。")
+                    }
+                    return
+                }
+                self.presentUpdate(plan, background:background)
+            }
+        }
+    }
+
+    func presentUpdate(_ plan: UpdatePlan, background: Bool = false) {
+        updateNote = ""
+        guard plan.app else {
+            pendingUpdate = nil
+            if !background {
+                updateDialog = UpdateDialog(title:"已是最新版本", text:"当前版本 v\(plan.current)。")
+            }
             return
         }
-        let title = plan.app ? "发现新版本 v\(plan.latest)" : "项目文件可更新"
+        if background {
+            if automatic { pendingUpdate = plan }
+            return
+        }
+        let title = "发现新版本 v\(plan.latest)"
         var text = "当前版本 v\(plan.current)"
         if !plan.notes.isEmpty { text += "\n\n" + plan.notes }
-        if active || busy {
-            updateDialog = UpdateDialog(title:title, text:text+"\n\n请在本机任务结束后更新。")
+        if frozen {
+            if automatic { pendingUpdate = plan }
+            text += automatic ? "\n\n本机任务结束后会自动安装并重启应用。" : "\n\n请在本机任务结束后更新。"
+            updateDialog = UpdateDialog(title:title, text:text)
             return
         }
-        let target = plan.app ? (plan.project ? "应用和配套项目文件" : "应用") : "配套项目文件"
-        text += "\n\n更新\(target)，保留本机设置。" + (plan.app ? "更新后自动重启应用。" : "")
+        text += "\n\n安装后自动重启应用，保留连接和标注设置。"
         updateDialog = UpdateDialog(title:title, text:text, plan:plan)
     }
 
-    func installUpdate(_ plan: UpdatePlan) {
+    func installUpdate(_ plan: UpdatePlan, background: Bool = false) {
         refresh()
-        guard !frozen && !checking else {
-            updateDialog = UpdateDialog(title:"暂时不能安装", text:"请在本机任务结束后更新。")
+        if background && (!automatic || !idleForUpdate) { return }
+        guard !frozen && !checking && !fetching else {
+            if !background { updateDialog = UpdateDialog(title:"暂时不能安装", text:"请在本机任务和连接检查结束后重试。") }
             return
         }
+        pendingUpdate = nil
         installing = true
+        let installedPath = Bundle.main.bundleURL
         let root = folder
         DispatchQueue.global(qos: .userInitiated).async {
             let (result, error) = updateHelper(Installed.self, in:root, plan:plan)
             DispatchQueue.main.async {
-                guard let result else {
+                guard result?.restart == true else {
                     self.installing = false
-                    self.updateDialog = UpdateDialog(title:"未完成更新", text:error ?? "无法确认安装结果，请再次检查版本。")
-                    return
-                }
-                if !result.restart {
-                    self.installing = false
-                    self.discover()
-                    self.updateDialog = UpdateDialog(title:"更新完成", text:"项目文件已更新。")
+                    self.updateNote = "更新未完成，请手动检查"
+                    self.nextCheck = Date().addingTimeInterval(30 * 60)
+                    if !background {
+                        self.updateDialog = UpdateDialog(title:"未完成更新", text:error ?? "无法确认安装结果，请再次检查版本。")
+                    }
                     return
                 }
                 let config = NSWorkspace.OpenConfiguration()
                 config.createsNewApplicationInstance = true
-                NSWorkspace.shared.openApplication(at:Bundle.main.bundleURL, configuration:config) { app, _ in
+                NSWorkspace.shared.openApplication(at:installedPath, configuration:config) { app, _ in
                     DispatchQueue.main.async {
                         self.installing = false
                         if app != nil {
@@ -223,69 +323,80 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     }
 
     func discover() {
-        guard !fetching && !installing else { return }
+        guard !fetching && !installing && !configuring && !busy else { return }
         fetching = true
-        notice = ""
         let root = folder
+        let choice = selected
         DispatchQueue.global(qos: .utility).async {
-            let (data, error) = callScript(in: root, args: ["scripts/monitor.py", "--workspaces"])
+            let (data, error) = callScript(in: root, args: ["scripts/portal.py", "status", choice])
             let list = try? JSONDecoder().decode([Workspace].self, from: data)
             DispatchQueue.main.async {
                 self.lastQuery = Date()
                 self.fetching = false
-                self.workspaces = list ?? []
+                if let list { self.workspaces = list }
+                else { self.workspaces = self.workspaces.map { var item = $0; item.device = nil; return item } }
                 self.connectionError = error ?? (list == nil ? "无法读取工作区，请刷新。" : "")
                 if self.workspaces.isEmpty && self.connectionError.isEmpty {
-                    self.connectionError = "GitHub 上还没有工作区。"
+                    self.connectionError = "服务器上还没有工作区。"
                 }
-                if self.current == nil {
-                    let prior = self.defaults.string(forKey: "workspace") ?? ""
-                    self.selected = self.workspaces.contains(where: { $0.name == prior }) ?
-                        prior : (self.workspaces.first?.name ?? "")
+                if !self.workspaces.isEmpty && self.current == nil {
+                    self.selected = self.workspaces[0].name
                 }
                 self.refresh()
+                if self.connected && !self.active { self.defaults.set(self.selected, forKey: "workspace") }
+                if list != nil && !choice.isEmpty && choice != self.selected && self.current != nil && self.current?.device == nil {
+                    self.discover()
+                }
             }
         }
     }
+
     func tick() {
         refresh()
-        if Date().timeIntervalSince(lastQuery) >= 60 && !busy { discover() }
+        if automatic, let plan = pendingUpdate, idleForUpdate {
+            installUpdate(plan, background:true)
+            return
+        }
+        if automatic && pendingUpdate == nil && nextCheck <= Date() && !showSetup && updateDialog == nil {
+            checkUpdates(background:true)
+        }
+        let interval: TimeInterval = phase == .waiting ? 8 : (active ? 20 : 60)
+        if Date().timeIntervalSince(lastQuery) >= interval && !busy { discover() }
     }
+
     func remember() {
         guard !active else { return }
-        if let n = number(workers) { defaults.set(String(n), forKey: "workers") }
-        if let n = number(batches) { defaults.set(String(n), forKey: "batches") }
-        if connected { defaults.set(selected, forKey: "workspace") }
-        defaults.set(!continuous, forKey: "fixedCount")
+        if let n = number(workers) { defaults.set(String(n), forKey:"workers") }
+        if let n = number(batches) { defaults.set(String(n), forKey:"batches") }
+        if connected { defaults.set(selected, forKey:"workspace") }
+        defaults.set(!continuous, forKey:"fixedCount")
         notice = ""
     }
+
     func number(_ value: String) -> Int? {
-        guard let n = Int(value.trimmingCharacters(in: .whitespaces)), n > 0 else { return nil }
+        guard let n = Int(value.trimmingCharacters(in:.whitespaces)), n > 0 else { return nil }
         return n
     }
+
     var validation: String? {
         if active { return nil }
-        if let issue = current?.issue { return issue }
-        if number(workers) == nil { return "并行数请填正整数。" }
-        if !continuous && number(batches) == nil { return "块数请填正整数。" }
-        if let space = current, !continuous, (number(batches) ?? 0) > space.blocks {
-            return "最多可选 \(space.blocks) 块。"
-        }
+        if number(workers) == nil { return "并行 Agent 数请填正整数。" }
+        if !continuous && number(batches) == nil { return "领取块数请填正整数。" }
         return nil
     }
+
     var summary: String {
-        if installing { return "正在安装更新…" }
+        if installing { return "正在安装新版，完成后将重新打开应用。" }
         if !notice.isEmpty { return notice }
         if active { return message }
         if fetching && current == nil { return "正在读取工作区…" }
-        if !connectionError.isEmpty { return connectionError }
+        if !connected { return "连接成功后即可开始标注。" }
         if let invalid = validation { return invalid }
         if !message.isEmpty && selected == lastRunWorkspace { return message }
-        if !continuous, let n = number(batches), let w = current, n <= w.blocks {
-            return "本机最多标注 \(min(n * w.size, w.count).formatted()) 篇"
-        }
-        return retry ? "先领普通块，再重试已有的异常块。" : ""
+        if !continuous, let n = number(batches) { return "本轮各工作区合计最多领取 \(n) 块。" }
+        return "优先领取普通块，首次失败的块排到队尾。"
     }
+
     func refresh() {
         guard !busy else { return }
         let local = folder.appendingPathComponent(".local")
@@ -299,41 +410,46 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         let latest: Progress? = read(local.appendingPathComponent("run-state.json"))
         let state = latest?.pid == info.pid ? latest : nil
         active = running
-        lastRunWorkspace = info.workspace
+        startWorkspace = info.workspace
+        let actual = state?.workspace ?? info.workspace
+        let moved = lastRunWorkspace != actual
+        lastRunWorkspace = actual
         let stop = local.appendingPathComponent("STOP-" + info.device)
         if running {
             if !wasActive {
                 workers = String(info.workers)
                 continuous = info.batches == nil
                 if let n = info.batches { batches = String(n) }
-                selected = info.workspace
-                retry = info.retry
+            }
+            if !wasActive || moved {
+                selected = actual
+                if moved && !fetching { discover() }
             }
             let closing = FileManager.default.fileExists(atPath: stop.path) || state?.phase == "draining"
             phase = closing ? .finishing : .running
-            if closing {
-                message = "完成已领取的块后停止。请保持窗口打开。"
-            } else if state?.phase == "waiting" {
+            if state?.phase == "waiting" {
                 phase = .waiting
-                message = "已暂停领取，同步恢复后继续。最多等待 5 分钟。"
-            } else if state?.phase == "maintenance" {
-                message = "正在整理本机缓存，完成后继续领取。"
+                message = closing ? "等待重连以提交剩余结果，最长 5 分钟。" : "已暂停领取，等待服务器重连，最长 5 分钟。"
+            } else if closing {
+                message = "已停止领取，正在提交在途结果。"
             } else if let s = state, s.issued > 0 {
-                message = "\(info.workspace) · 已领 \(s.issued) 块，完成 \(s.completed) 块"
-                    + (s.failed > 0 ? "，异常 \(s.failed) 块" : "")
+                message = "\(actual) · 已领 \(s.issued) 块，完成 \(s.completed) 块"
+                    + (s.failed > 0 ? "，未完成 \(s.failed) 块" : "")
+                    + ((s.requeued ?? 0) > 0 ? "，回队 \(s.requeued ?? 0) 次" : "")
             } else { message = "正在领取任务…" }
-        } else if state?.phase == "finished" && state?.reason == "network_timeout" && selected == info.workspace {
+        } else if state?.phase == "finished" && state?.reason == "network_timeout" && selected == actual {
             phase = .error
-            message = "同步超时，已停止。请刷新进度。"
-        } else if !connected || selected != info.workspace {
+            message = "服务器连接超时，已停领。请重连后核对进度。"
+        } else if !connected || selected != actual {
             phase = connected ? .ready : .missing
             message = ""
         } else if let s = state, s.phase == "finished" {
-            let counts = "完成 \(s.completed) 块" + (s.failed > 0 ? "，异常 \(s.failed) 块" : "")
+            let counts = "完成 \(s.completed) 块" + (s.failed > 0 ? "，未完成 \(s.failed) 块" : "")
+                    + ((s.requeued ?? 0) > 0 ? "，回队 \(s.requeued ?? 0) 次" : "")
             switch s.reason {
-            case "quota": phase = .quota; message = counts
-            case "sync_error": phase = .error; message = "同步失败，请查看本机日志。" + counts
-            case "error": phase = .error; message = "会话失败，已停止领取。" + counts
+            case "quota": phase = .quota; message = "Codex 额度用尽，已停止领取。" + counts
+            case "sync_error": phase = .error; message = "服务器未确认提交，请核对进度和日志。" + counts
+            case "error": phase = .error; message = "请检查 Codex 登录和会话日志。" + counts
             case "app_closed", "interrupted": phase = .stopped; message = "任务中断。" + counts
             case "stopped": phase = .stopped; message = counts
             case "empty": phase = .done; message = "没有可领取的块。" + counts
@@ -341,20 +457,18 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             }
         } else {
             phase = .error
-            message = "任务中断，请查看 .local 中的日志。"
+            message = "上次任务中断，请在连接设置中查看日志。"
         }
         if wasActive && !running {
-            retry = false
             discover()
         }
     }
     func arguments(start: Bool) -> [String]? {
         if !start { return ["stop"] }
-        guard let count = number(workers), canStart, let space = current else { return nil }
-        var args = ["start", "--workspace", selected, "--workers", String(min(count, space.blocks)),
+        guard let count = number(workers), canStart else { return nil }
+        var args = ["start", "--workspace", selected, "--workers", String(count),
                     "--owner-pid", String(ProcessInfo.processInfo.processIdentifier)]
         if !continuous, let n = number(batches) { args += ["--blocks", String(n)] }
-        if retry { args.append("--retry-errors") }
         return args
     }
     func act(start: Bool) {
@@ -369,6 +483,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                 self.busy = false
                 self.notice = error ?? ""
                 self.refresh()
+                if error != nil || (start && !self.active) { self.discover() }
             }
         }
     }
@@ -384,7 +499,17 @@ private func callScript(in root: URL, args: [String]) -> (Data, String?) {
     proc.environment = env
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
     proc.currentDirectoryURL = root
-    proc.arguments = ["python3"] + args
+    if let path = args.first, path.hasPrefix("scripts/") {
+        #if TEST_CONTROLLER
+        let script = root.appendingPathComponent(path)
+        #else
+        guard let script = Bundle.main.resourceURL?.appendingPathComponent("client").appendingPathComponent(path),
+              FileManager.default.fileExists(atPath:script.path) else { return (Data(), "应用组件缺失，请重新安装。") }
+        #endif
+        proc.arguments = ["python3", "-E", "-s", "-B", script.path] + args.dropFirst()
+    } else {
+        proc.arguments = ["python3"] + args
+    }
     proc.standardInput = FileHandle.nullDevice
     proc.standardOutput = pipe
     proc.standardError = pipe
@@ -395,13 +520,9 @@ private func callScript(in root: URL, args: [String]) -> (Data, String?) {
         if proc.terminationStatus == 0 { return (data, nil) }
         let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.contains("Traceback") || raw.isEmpty {
-            return (Data(), "脚本执行失败，请查看 .local 中的日志。")
+            return (Data(), "请检查 Python 版本，或在连接设置中查看日志。")
         }
         if raw.contains("找不到 Codex CLI") { return (Data(), "未找到 Codex CLI，请先安装。") }
-        if raw.contains("git fetch 失败") || raw.contains("GitHub 暂时无法连接") {
-            return (Data(), "无法连接 GitHub，请检查网络后刷新。")
-        }
-        if raw.contains("尚未连接 GitHub") { return (Data(), "请先配置 Git 远程仓库 origin。") }
         if raw.contains("env: python3:") { return (Data(), "请安装 Python 3.9 或更高版本。") }
         return (Data(), String(raw.prefix(110)))
     } catch {
@@ -459,25 +580,6 @@ private struct NumberBox: View {
     }
 }
 
-private struct RetrySwitch: ToggleStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        Button { configuration.isOn.toggle() } label: {
-            Capsule()
-                .fill(configuration.isOn ? Brand.solid : Brand.adaptive(0xC7D1DF, 0x4D5D70))
-                .frame(width: 35, height: 20)
-                .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-                    Circle().fill(Color.white).frame(width: 16, height: 16).padding(2)
-                }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isOn)
-                .frame(height: 32).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch) }
-    }
-}
-
 private extension View {
     func panelCard() -> some View {
         self.padding(.horizontal, 18)
@@ -492,39 +594,84 @@ private struct Panel: View {
         .flatMap { NSImage(contentsOf: $0) }
 
     private var header: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: 10) {
             if let icon = Self.icon {
-                Image(nsImage: icon).resizable().interpolation(.high).frame(width: 54, height: 54)
+                Image(nsImage: icon).resizable().interpolation(.high).frame(width: 52, height: 52)
                     .accessibilityHidden(true)
             }
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     Text("AI4S 论文标注").font(.system(size: 20, weight: .semibold))
                     Text("v" + appVersion).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Brand.muted)
                 }
-                Text("Astra 6.3 轻度  ·  每块 \(model.current.flatMap { $0.size > 0 ? $0.size : nil } ?? 500) 篇")
-                    .font(.system(size: 12.5)).foregroundStyle(Brand.muted)
-            }
-            Spacer(minLength: 4)
-            Button { model.checkUpdates() } label: {
-                HStack(spacing: 5) {
-                    if model.checking || model.installing { ProgressView().controlSize(.small) }
-                    else { Image(systemName: "arrow.down.circle").font(.system(size: 14)) }
-                    Text(model.installing ? "更新中" : model.checking ? "检查中" : "检查更新")
+                HStack(spacing:6) {
+                    Circle().fill(model.connected ? Brand.success : Brand.muted).frame(width:7,height:7)
+                    Text(model.connectionTitle).lineLimit(1).truncationMode(.middle)
+                        .font(.system(size:12.5, weight:.medium)).foregroundStyle(model.connected ? Brand.success : Brand.muted)
                 }
-                .font(.system(size: 13, weight: .medium))
-                .frame(height: 32).padding(.horizontal, 4).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).foregroundStyle(Brand.accent).fixedSize()
-            .help("检查应用和项目更新").disabled(model.checking || model.installing || model.busy)
-        }
-        .padding(.leading, -4)
+            Spacer(minLength:8)
+            Button { model.showSetup = true } label: {
+                Label("连接设置", systemImage:"slider.horizontal.3")
+                    .font(.system(size:13, weight:.medium))
+                    .padding(.horizontal,11).frame(height:30)
+                    .background(Brand.surface, in:RoundedRectangle(cornerRadius:8))
+                    .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(Brand.line))
+                    .contentShape(Rectangle())
+            }.fixedSize().buttonStyle(.plain).foregroundStyle(Brand.accent).disabled(model.installing)
+        }.frame(height:54).padding(.leading,-4)
+    }
+
+    fileprivate var setup: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text("连接标注服务器").font(.system(size:19, weight:.semibold))
+                Spacer()
+                Circle().fill(model.connected ? Brand.success : Brand.muted).frame(width:7, height:7)
+                Text(model.connected ? "已连接" : "未连接").foregroundStyle(Brand.muted)
+            }
+            VStack(alignment:.leading, spacing: 0) {
+                HStack {
+                    VStack(alignment:.leading, spacing:5) {
+                        Text("1   将本机公钥发给管理员").fontWeight(.semibold)
+                        Text("私钥保存在这台 Mac 上。").font(.system(size:12)).foregroundStyle(Brand.muted)
+                    }
+                    Spacer()
+                    Button("复制本机公钥") { model.deviceAction("public-key") }
+                }.frame(height:72)
+                Brand.line.frame(height:1)
+                HStack {
+                    VStack(alignment:.leading, spacing:5) {
+                        Text("2   导入管理员发来的文件").fontWeight(.semibold)
+                        Text("验证成功后，下次打开会自动连接。").font(.system(size:12)).foregroundStyle(Brand.muted)
+                    }
+                    Spacer()
+                    Button("导入接入文件…") { model.importProfile() }
+                }.frame(height:72)
+            }.panelCard().disabled(model.frozen || model.fetching)
+            HStack(alignment:.top,spacing:7) {
+                if model.configuring { ProgressView().controlSize(.small) }
+                Text(model.active ? "任务运行期间无法更改连接。" : model.setupMessage)
+                    .font(.system(size:12.5)).foregroundStyle(model.setupFailed ? Brand.danger : Brand.muted)
+                    .lineLimit(3).textSelection(.enabled).fixedSize(horizontal:false, vertical:true)
+            }.frame(minHeight:30, alignment:.top)
+            HStack {
+                Button("查看本机日志") { NSWorkspace.shared.open(model.local) }
+                    .buttonStyle(.link)
+                Spacer()
+                Button("重新连接") { model.setupMessage = ""; model.discover() }
+                    .disabled(model.configuring || model.fetching || model.busy)
+                Button("完成") { model.showSetup = false }
+                    .keyboardShortcut(.defaultAction).disabled(model.configuring)
+            }
+        }.font(.system(size:13.5)).padding(24).frame(width:455)
+        .foregroundStyle(Brand.ink).background(Brand.canvas).interactiveDismissDisabled(model.configuring)
     }
 
     private var workspaceSelector: some View {
         HStack(spacing: 10) {
             Text("工作区").font(.system(size: 14, weight: .semibold))
-            if !model.workspaces.isEmpty {
+            if !model.workspaces.isEmpty && (model.connected || model.workspaces.count > 1) {
                 Menu {
                     Picker("工作区", selection: $model.selected) {
                         ForEach(model.workspaces) { ws in Text(ws.name).tag(ws.name) }
@@ -541,13 +688,18 @@ private struct Panel: View {
                 }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
                 .frame(maxWidth: 184, alignment: .leading)
-                .disabled(model.busy || model.fetching || model.installing)
+                .disabled(model.busy || model.fetching || model.installing || model.configuring)
                 .accessibilityLabel("选择工作区").accessibilityValue(model.selected)
                 .help(model.active ? "切换查看进度，本机任务保持不变" : "选择工作区")
             }
             Spacer(minLength: 0)
-            if let w = model.current, w.issue == nil {
-                Text("共 \(w.blocks) 块").font(.system(size: 12.5)).foregroundStyle(Brand.muted).fixedSize()
+            if model.connected {
+                Button { NSWorkspace.shared.open(boardURL) } label: {
+                    HStack(spacing: 4) {
+                        Text("进度看板")
+                        Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold))
+                    }.font(.system(size: 12.5, weight: .medium))
+                }.buttonStyle(.plain).foregroundStyle(Brand.accent).help("在浏览器中打开服务器看板")
             }
             Button { model.discover() } label: {
                 Group {
@@ -573,34 +725,38 @@ private struct Panel: View {
     private var progressCard: some View {
         VStack(spacing: 0) {
             workspaceSelector
-            if let w = model.current, w.issue == nil {
+            if model.connected, let w = model.current {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(String(format: "%.2f%%", w.ratio * 100))
                         .font(.system(size: 26, weight: .semibold)).foregroundStyle(Brand.accent)
                     Spacer(minLength: 0)
-                    Text("已标注 \(w.completed.formatted()) / \(w.count.formatted()) 篇")
+                    Text("已完成 \(w.done.formatted()) / \(w.blocks.formatted()) 块")
                         .font(.system(size: 13)).foregroundStyle(Brand.muted)
                 }.lineLimit(1).minimumScaleFactor(0.85).padding(.top, 10)
                 GeometryReader { geo in
-                    Capsule().fill(Brand.track).overlay(alignment: .leading) {
-                        Capsule().fill(Brand.accent).frame(width: geo.size.width * min(1, max(0, w.ratio)))
-                    }
+                    let width = geo.size.width / CGFloat(max(1,w.blocks))
+                    HStack(spacing:0) {
+                        Brand.accent.frame(width: width * CGFloat(w.done))
+                        Brand.success.frame(width: width * CGFloat(w.running))
+                        Brand.track
+                        Brand.danger.frame(width: width * CGFloat(w.errors))
+                    }.clipShape(Capsule())
                 }
                 .frame(height: 7).padding(.top, 8).accessibilityHidden(true)
                 HStack(spacing: 0) {
-                    metric("已完成", w.done)
+                    metric("已完成", w.done, color: Brand.accent)
                     Brand.line.frame(width: 1, height: 26)
-                    metric("进行中", w.running, color: w.running > 0 ? Brand.accent : Brand.ink)
+                    metric("进行中", w.running, color: w.running > 0 ? Brand.success : Brand.ink)
                     Brand.line.frame(width: 1, height: 26)
-                    metric("待领取", max(0, w.blocks - w.running - w.done - w.errors))
+                    metric("待领取", w.pending)
                     Brand.line.frame(width: 1, height: 26)
                     metric("异常", w.errors, color: w.errors > 0 ? Brand.danger : Brand.ink)
                 }.padding(.top, 17)
             } else {
                 VStack(spacing: 10) {
-                    Image(systemName: model.fetching ? "cloud" : "icloud.slash")
+                    Image(systemName: model.fetching ? "network" : "network.slash")
                         .font(.system(size: 23)).accessibilityHidden(true)
-                    Text(model.fetching ? "正在读取工作区…" : (model.current?.issue ?? model.connectionError))
+                    Text(model.fetching ? "正在连接标注服务器…" : (model.phase == .waiting ? "正在尝试重新连接标注服务器…" : (model.connectionError.isEmpty ? "请先连接标注服务器" : model.connectionError)))
                         .multilineTextAlignment(.center).lineLimit(3).textSelection(.enabled)
                 }.font(.system(size: 13)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -642,63 +798,84 @@ private struct Panel: View {
                     mode("指定块数", continuous: false)
                 }.padding(2).background(Brand.track, in: RoundedRectangle(cornerRadius: 8))
                  .accessibilityElement(children: .contain).accessibilityLabel("领取方式")
-                 .help("有空位就领取，直到没有可领的块或额度用尽。也可以指定本机总块数。")
+                 .help("有空位就领取，自动接续各工作区。指定块数包含重试，以本轮总领取次数为准。")
             }.frame(height: 46)
             Brand.line.frame(height: 1)
             HStack {
-                Text("重试异常块")
+                Text("接续顺序")
                 Spacer()
-                Toggle("重试异常块", isOn: $model.retry)
-                    .toggleStyle(RetrySwitch())
-            }
-            .frame(height: 46).help("先领普通块，再从头重试启动前已有的异常块。每块只重试一次。")
+                let order = model.route.joined(separator:"  →  ")
+                Text(model.connected ? order : "连接后显示")
+                    .font(.system(size:13,weight:.medium).monospacedDigit())
+                    .foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.tail)
+                    .help(order)
+            }.frame(height:46).help("从所选工作区开始，按列表顺序接续，每轮各访问一次。重试也计入本轮总上限。")
         }
         .font(.system(size: 14, weight: .medium)).panelCard().disabled(model.frozen)
     }
 
     private var status: some View {
-        let loading = model.fetching && model.current == nil && !model.active
-        let invalid = model.validation != nil && model.current?.issue == nil
-        let issue = model.current?.issue != nil && !model.active
+        let invalid = model.connected && model.validation != nil
         let commandFailed = !model.notice.isEmpty && !model.busy
-        let warn = invalid || issue || commandFailed || model.phase == .error || model.phase == .finishing
-        let tint = warn ? Brand.danger : (loading ? Brand.muted : model.phase.tint)
+        let warn = invalid || commandFailed || model.phase == .error
+        let tint = warn ? Brand.danger : model.phase.tint
         let title: String
         if commandFailed { title = model.active ? "停止失败" : "启动失败" }
         else if invalid { title = "检查设置" }
-        else if issue { title = "工作区异常" }
-        else if loading { title = "连接中" }
+        else if model.busy { title = model.active ? "收尾中" : "启动中" }
+        else if !model.connected && !model.active { title = "未启动" }
         else { title = model.phase.rawValue }
-        let showDetail = model.active || (model.connected && !issue) || model.installing || commandFailed
-        return HStack(spacing: 8) {
-            Text("本机任务").font(.system(size: 14, weight: .semibold)).fixedSize()
-            if showDetail && !model.summary.isEmpty {
-                let showClose = model.active && model.phase == .running && !commandFailed
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.summary).foregroundStyle(warn ? Brand.danger : Brand.muted)
-                        .lineLimit(showClose ? 1 : 2).help(model.summary)
-                    if showClose { Text("关闭窗口会中断标注。").foregroundStyle(Brand.muted) }
-                }.font(.system(size: 12))
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("本机任务").font(.system(size: 14, weight: .semibold))
+                Text(model.summary).font(.system(size: 12.5))
+                    .foregroundStyle(warn ? Brand.danger : Brand.muted)
+                    .lineLimit(2).help(model.summary)
             }
             Spacer(minLength: 0)
             HStack(spacing: 5) {
-                Circle().fill(tint).frame(width: 7, height: 7)
+                Circle().fill(tint).frame(width: 6, height: 6)
                 Text(title).font(.system(size: 12.5, weight: .medium)).foregroundStyle(tint)
-            }.fixedSize()
-        }.frame(height: 49).padding(.horizontal, 4)
+            }.padding(.horizontal,10).padding(.vertical,6)
+                .background(tint.opacity(0.08), in:Capsule()).fixedSize()
+        }.frame(height: 72).padding(.horizontal, 3)
     }
 
     private var actions: some View {
         HStack(spacing: 12) {
-            Button { model.act(start: true) } label: {
-                Label("启动标注", systemImage: "play.fill")
-            }.buttonStyle(ActionStyle(primary: true)).disabled(!model.canStart)
+            if model.needsSetup {
+                Button { model.showSetup = true } label: {
+                    Label("连接服务器", systemImage: "link")
+                }.buttonStyle(ActionStyle(primary:true)).disabled(model.frozen)
+            } else {
+                Button { model.act(start: true) } label: {
+                    Label("开始标注", systemImage: "play.fill")
+                }.buttonStyle(ActionStyle(primary: true)).disabled(!model.canStart)
+            }
             Button { model.act(start: false) } label: {
-                Label("停止", systemImage: "stop.fill")
+                Label("停止领取", systemImage: "stop.fill")
             }.buttonStyle(ActionStyle(primary: false))
                 .disabled(model.busy || !model.active || model.phase == .finishing)
                 .help("停止领取，完成已领取的块后停止")
         }
+    }
+
+    private var updateBar: some View {
+        HStack(spacing: 8) {
+            Toggle("自动更新", isOn:$model.automatic)
+                .toggleStyle(.checkbox).font(.system(size:12.5)).fixedSize().disabled(model.installing)
+                .help("启动时和每 6 小时检查正式版，本机任务结束后安装并重启。")
+            Spacer(minLength:0)
+            if model.checking || model.installing { ProgressView().controlSize(.small) }
+            Text(model.updateStatus).font(.system(size:12)).lineLimit(1)
+                .foregroundStyle(Brand.muted).help(model.updateStatus)
+            if !model.installing && !model.checking {
+                Button { model.checkUpdates() } label: {
+                    Label("检查更新", systemImage:"arrow.down.circle").font(.system(size:12.5,weight:.medium))
+                }.buttonStyle(.plain).foregroundStyle(Brand.accent).fixedSize()
+                    .disabled(model.busy || model.configuring)
+            }
+        }.frame(height:26).padding(.horizontal,3)
     }
 
     var body: some View {
@@ -708,10 +885,12 @@ private struct Panel: View {
             status
             settings
             actions.padding(.top, 16)
+            updateBar.padding(.top, 12)
         }
-        .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 19)
+        .padding(.horizontal, 22).padding(.top, 12).padding(.bottom, 15)
         .frame(width: Brand.size.width, height: Brand.size.height)
         .foregroundStyle(Brand.ink).tint(Brand.accent).background(Brand.canvas)
+        .sheet(isPresented:$model.showSetup) { setup }
         .alert(item: $model.updateDialog) { dialog in
             if let plan = dialog.plan {
                 return Alert(title:Text(dialog.title), message:Text(dialog.text),
@@ -721,7 +900,7 @@ private struct Panel: View {
             return Alert(title:Text(dialog.title), message:Text(dialog.text), dismissButton:.default(Text("好")))
         }
         .onChange(of: model.selected) { _ in
-            if !model.active { model.retry = false }
+            if !model.connected && model.current != nil { model.discover() }
             model.remember()
             model.refresh()
         }
@@ -736,9 +915,26 @@ private struct Panel: View {
 
 @MainActor private class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var controller: Controller?
-    func windowShouldClose(_ sender: NSWindow) -> Bool { controller?.installing != true }
+    private var quitConfirmed = false
+    private func allowQuit() -> Bool {
+        guard let model = controller else { return true }
+        if model.installing || model.busy || model.configuring { return false }
+        guard model.active && !quitConfirmed else { return true }
+        let alert = NSAlert()
+        alert.messageText = "本机还有任务正在处理"
+        alert.informativeText = "立即退出会中断未提交的块。如需正常收尾，点「停止领取」，等待本机任务结束。"
+        alert.addButton(withTitle:"保持运行")
+        alert.addButton(withTitle:"停止领取")
+        alert.addButton(withTitle:"立即退出")
+        switch alert.runModal() {
+        case .alertSecondButtonReturn: model.act(start:false); return false
+        case .alertThirdButtonReturn: quitConfirmed = true; return true
+        default: return false
+        }
+    }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { allowQuit() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        controller?.installing == true ? .terminateCancel : .terminateNow
+        allowQuit() ? .terminateNow : .terminateCancel
     }
     var window: NSWindow!
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -761,11 +957,24 @@ private struct Panel: View {
         let model = Controller(URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
                                defaults: UserDefaults(suiteName: "ai4s.preview." + UUID().uuidString)!, load: false)
         #else
-        guard let root = projectRoot() else { NSApp.terminate(nil); return }
+        guard let root = projectRoot() else {
+            let alert = NSAlert()
+            alert.messageText = "无法打开客户端"
+            alert.informativeText = "请检查本机应用支持目录权限，或重新下载完整安装包。"
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
         let model = Controller(root)
         #endif
         controller = model
-        let host = NSHostingView(rootView: Panel(model: model))
+        let panel = Panel(model: model)
+        #if DEBUG
+        let setupOnly = ProcessInfo.processInfo.environment["PANEL_PREVIEW"]?.contains("setup") == true
+        let host = NSHostingView(rootView:setupOnly ? AnyView(panel.setup) : AnyView(panel))
+        #else
+        let host = NSHostingView(rootView:panel)
+        #endif
         window = NSWindow(contentRect: NSRect(origin: .zero, size: Brand.size),
                           styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
@@ -782,54 +991,51 @@ private struct Panel: View {
         window.makeFirstResponder(nil)
         #if DEBUG
         if let dest = ProcessInfo.processInfo.environment["PANEL_PREVIEW"] {
-            model.workspaces = [Workspace(name: "2026", blocks: 372, count: 185804, completed: 0, done: 0,
-                                           errors: 0, running: 0, size: 500, issue: nil)]
+            model.workspaces = [Workspace(name:"2026", blocks:100, done:68, errors:2, running:6, device:"mac-01")]
+            for name in ["2025","2024","2023"] {
+                model.workspaces.append(Workspace(name:name,blocks:300,done:0,errors:0,running:0))
+            }
             model.selected = "2026"
             model.phase = .ready
-            precondition(model.arguments(start: true)?.contains("2026") == true)
+            precondition(model.arguments(start:true)?.contains("2026") == true)
             model.continuous = !dest.contains("fixed")
-            model.retry = !model.continuous
             if !model.continuous { model.batches = "8" }
-            precondition(model.arguments(start: true)?.contains("--retry-errors") == model.retry)
-            precondition(model.arguments(start: false) == ["stop"])
+            precondition(model.arguments(start:false) == ["stop"])
             if dest.contains("run") || dest.contains("stop") || dest.contains("wait") {
-                model.workspaces = [Workspace(name: "2026", blocks: 372, count: 185804, completed: 63000,
-                                    done: 126, errors: 2, running: 8, size: 500, issue: nil)]
                 model.active = true
                 model.phase = .running
                 model.message = "2026 · 已领 12 块，完成 8 块"
             }
             if dest.contains("wait") {
                 model.phase = .waiting
-                model.message = "已暂停领取，同步恢复后继续。最多等待 5 分钟。"
+                model.message = "已暂停领取，等待服务器重连，最长 5 分钟。"
             }
             if dest.contains("stop") {
-                model.active = true
                 model.phase = .finishing
-                model.message = "完成已领取的块后停止。请保持窗口打开。"
+                model.message = "已停止领取，正在提交在途结果。"
             }
-            if dest.contains("offline") {
+            if dest.contains("offline") || setupOnly {
                 model.workspaces = []
-                model.connectionError = "无法连接 GitHub，请检查网络后刷新。"
+                model.connectionError = "请先导入管理员发放的接入文件。"
                 model.phase = .missing
-            }
-            if dest.contains("maintenance") {
-                model.active = true
-                model.phase = .running
-                model.message = "正在整理本机缓存，完成后继续领取。"
             }
             if dest.contains("syncerror") {
                 model.lastRunWorkspace = model.selected
                 model.phase = .error
-                model.message = "同步失败，请查看本机日志。完成 3 块，异常 2 块"
+                model.message = "服务器未确认提交，请核对进度和日志。"
             }
             if dest.contains("invalid") { model.workers = "0" }
+            if dest.contains("update") {
+                model.pendingUpdate = UpdatePlan(current:"2.0.0",latest:"2.0.1",ticket:"demo",notes:"",app:true)
+            }
             window.appearance = NSAppearance(named: dest.contains("dark") ? .darkAqua : .aqua)
+            if setupOnly { window.setContentSize(host.fittingSize) }
             host.layoutSubtreeIfNeeded()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
                 host.cacheDisplay(in: host.bounds, to: bitmap)
                 try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: dest))
+                self.quitConfirmed = true
                 NSApp.terminate(nil)
             }
             return

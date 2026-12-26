@@ -1,0 +1,220 @@
+"""Client for the paper service. All traffic goes through the local SSH tunnel."""
+import base64
+import http.client
+import json
+import re
+import socket
+import time
+from urllib.parse import quote
+import uuid
+
+from common import CONFIG, dump, identity, manifest, require, sha, workspace
+
+from tunnel import PORT, SETTINGS, profile, sockets
+RECOVERY_SECONDS = 300
+
+
+class PrivateAPI(http.client.HTTPConnection):
+    """Bearer tokens on managed devices never traverse a shared local TCP port."""
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(self.path))
+
+
+class NetworkError(RuntimeError):
+    """Retry only failed reads or requests with a stable idempotency key."""
+
+
+class NetworkTimeout(RuntimeError):
+    pass
+
+
+def parse_entry(entry):
+    require(isinstance(entry, dict) and set(entry) == {"device", "token"}, "设备配置格式无效。")
+    device, token = entry["device"], entry["token"]
+    require(isinstance(token, str) and re.fullmatch("[A-Za-z0-9_-]{32,128}", token)
+            and isinstance(device, str) and re.fullmatch("[A-Za-z0-9_-]{1,32}", device),
+            "设备配置格式无效。")
+    return entry
+
+
+def entries():
+    require(SETTINGS.is_file(), "缺少设备配置，请导入本机凭证。")
+    require(not SETTINGS.is_symlink() and not SETTINGS.stat().st_mode & 0o077,
+            "设备凭证权限过宽，请将 database.json 权限设为 600。")
+    try:
+        values = json.loads(SETTINGS.read_bytes())["workspaces"]
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("无法读取设备配置，请检查 database.json。") from None
+    require(isinstance(values, dict), "设备配置格式无效。")
+    return values
+
+
+def settings(name):
+    details = entries().get(workspace(name))
+    require(details is not None, "请导入此工作区的设备凭证。")
+    return parse_entry(details)
+
+
+def query(path, data=None, token=None, binary=False, timeout=15, connection=None):
+    info = connection or profile()
+    conn = (PrivateAPI(sockets(info)[1], timeout) if info else
+            http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout))
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        conn.request("POST" if data is not None else "GET", path,
+                     dump(data) if data is not None else None, headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status >= 500 or resp.status in (408, 429):
+            raise NetworkError("标注服务暂不可用")
+        if resp.status == 409:
+            # Losing one claim must not abort other devices or other active slots.
+            reason = json.loads(raw).get("detail")
+            if reason == "workspace version mismatch":
+                raise ValueError("工作区规则版本不同，请检查应用更新。")
+            if reason == "workspace is read-only":
+                raise ValueError("此工作区暂未开放领取。")
+            if reason == "stale" and binary:
+                return None
+            if reason in ("stale", "stale or conflicting submission") and path.endswith("/finish"):
+                return {"status": "stale"}
+        if resp.status in (401, 403):
+            raise ValueError("设备凭证未获授权，请重新导入。")
+        require(resp.status == 200, "标注服务拒绝请求，请检查设备授权和工作区版本（HTTP %s）" % resp.status)
+        if binary:
+            require(sha(raw) == resp.getheader("X-Content-SHA256"), "论文块摘要校验失败")
+            return raw
+        return json.loads(raw)
+    except (OSError, http.client.HTTPException) as exc:
+        raise NetworkError("无法连接标注服务，请检查 SSH 隧道") from exc
+    finally:
+        conn.close()
+
+
+def listing(timeout=6):
+    result = []
+    data = query("/api/progress", timeout=timeout)
+    for w in data["workspaces"]:
+        blocks = w["blocks"] or []
+        # Match the website without sweeping leases or trusting the Mac clock.
+        for x in blocks:
+            if x["state"] == "running" and (x.get("until") or 0) <= data["at"]:
+                x["state"] = "error" if (x.get("failures") or 0) >= 1 else "pending"
+        done = [x for x in blocks if x["state"] == "done"]
+        item = dict(name=w["name"], blocks=len(blocks), count=sum(x["count"] for x in blocks),
+                    size=max((x["count"] for x in blocks), default=CONFIG["batch_size"]),
+                    completed=sum(x["count"] for x in done), done=len(done),
+                    errors=sum(x["state"] == "error" for x in blocks),
+                    running=sum(x["state"] == "running" for x in blocks))
+        if not w["enabled"]:
+            item["issue"] = "工作区未开放领取"
+        result.append(item)
+    return result
+
+
+def ticket(t):
+    return dict(batch=t["batch"], claim=t["claim"])
+
+
+class Database:
+    def __init__(self, name, device=None, *, entry=None, connection=None):
+        self.connection = connection
+        self.name = workspace(name)
+        entry = settings(name) if entry is None else parse_entry(entry)
+        require(device is None or device == entry["device"], "本机代号与数据库授权不一致")
+        self.device = entry["device"]
+        self.token = entry["token"]
+        self.path = "/v1/" + quote(name, safe="") + "/"
+        self.m = None
+        self.on_wait = None
+        self.cancel_wait = None
+
+    def recover(self, operation):
+        """One retry window per operation. The body and request ID never change."""
+        deadline = time.monotonic() + RECOVERY_SECONDS
+        delay = 3
+        waiting = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NetworkTimeout("等待标注服务超时，调度已停止。")
+            try:
+                result = operation(min(20, remaining))
+            except NetworkError:
+                if not self.on_wait or (self.cancel_wait and self.cancel_wait()):
+                    raise
+                if not waiting:
+                    waiting = True
+                    self.on_wait(True)
+                wake = min(deadline, time.monotonic() + delay)
+                while True:
+                    left = wake - time.monotonic()
+                    if left <= 0:
+                        break
+                    if self.cancel_wait and self.cancel_wait():
+                        raise
+                    time.sleep(min(.2, left))
+                delay = min(20, 2*delay)
+            else:
+                if waiting:
+                    self.on_wait(False)
+                return result
+
+    def snapshot(self, timeout=20):
+        data = self.recover(lambda remaining: query(self.path + "snapshot", token=self.token,
+                                                     timeout=min(timeout, remaining), connection=self.connection))
+        require(self.device == data["device"], "服务端设备代号不一致")
+        m = manifest(self.name, base64.b64decode(data["manifest"], validate=True))
+        if self.m is not None:
+            require(m["_digest"] == self.m["_digest"], "工作区输入有变化")
+        self.m = m
+        self.version = identity(m)
+        return data
+
+    def post(self, action, body):
+        payload = dict(identity=self.version, **body)
+        return self.recover(lambda timeout: query(self.path + action, payload, self.token,
+                                                  action == "batch", timeout))
+
+    def reserve(self, n, cancelled, eligible, replacement):
+        if cancelled():
+            return []
+        return self.post("claim", dict(count=min(n, 64), request_id=uuid.uuid4().hex,
+                                       eligible=eligible or {}, replacement=replacement))
+
+    def download(self, t):
+        raw = self.post("batch", dict(ticket=ticket(t)))
+        if raw is not None:
+            require(sha(raw) == self.m["batches"][t["batch"]]["sha256"], "下载的分块与清单不一致")
+        return raw
+
+    def heartbeat(self, tickets=()):
+        renewed = {}
+        expired = []
+        tickets = list(tickets)
+        for offset in range(0, max(len(tickets), 1), 128):
+            answer = self.post("heartbeat", dict(tickets=[ticket(t) for t in tickets[offset:offset+128]]))
+            renewed.update(answer["renewed"])
+            expired.extend(answer["expired"])
+        return {"renewed": renewed, "expired": expired}
+
+    def finish(self, report, interruption=""):
+        t = report["ticket"]
+        error = interruption or report.get("error")
+        data = dict(ticket=ticket(t), seconds=report.get("seconds"), usage=report.get("usage", {}),
+                    calls=report.get("calls", 0))
+        if error:
+            data["error"] = error
+        else:
+            data["items"] = report["items"]
+        result = self.post("finish", data)["status"]
+        require(result in ("done", "pending", "error", "stale"), "未能确认标注结算状态")
+        return result

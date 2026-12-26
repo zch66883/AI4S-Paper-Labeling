@@ -1,13 +1,10 @@
-"""Check the handoff for a release and refresh the real README in memory only."""
+"""Require the current release handoff, user workflow, and a static, data-free README."""
 import json
-import re
-import sys
 from pathlib import Path
-from urllib.parse import quote
+import re
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-from monitor import BEGIN, END, board, totals
 
 
 def require(condition, message):
@@ -24,46 +21,43 @@ def check_handoff(text, version):
     for field in ("变更", "兼容", "验证"):
         require(re.search(rf"^- {field}\s+\S", latest, re.MULTILINE),
                 f"AGENTS.md 最新发布记录缺少「{field}」说明")
+    body = text.partition("\n## 发布记录\n")[0]
+    for filename in ("database", "queue_rules", "recovery", "workset", "enrollment",
+                     "board", "cache_lifecycle", "sync_concurrency", "desktop", "offline", "update"):
+        require(f"tests/{filename}.py" in body and (ROOT/f"tests/{filename}.py").is_file(),
+                "发布测试缺少 "+filename)
+    require("--retry-errors" not in body and "monitor/progress.svg" not in body,
+            "交接手册含过时的重试或看板操作")
 
 
-def check_dashboard(readme):
-    require(readme.count(BEGIN) == readme.count(END) == 1 and readme.index(BEGIN) < readme.index(END),
-            "README.md 应保留唯一且顺序正确的看板标记")
-    head, tail = readme.split(BEGIN)[0], readme.split(END)[1]
-    require("\n## " not in head, "请将进度放在 README 正文之前")
-    require("(AGENTS.md)" in tail, "README 缺少交接文档入口")
+def check_reader(text):
+    begin, end = "<!-- dashboard:start -->", "<!-- dashboard:end -->"
+    require(text.count(begin)==text.count(end)==1 and text.index(begin)<text.index(end), "软件入口标记有误")
+    area = text.split(begin)[1].split(end)[0]
+    require("releases/latest/download/AI4S-Paper-Labeling-macOS.zip" in area, "缺少用户下载入口")
+    for word in ("已连接", "未连接", "复制本机公钥", "导入接入文件", "接续顺序",
+                 "首次", "第二次", "自动更新", "进度看板", "(AGENTS.md)"):
+        require(word in text, "缺少用户说明 "+word)
+    for old in ("git clone", "gh auth", "monitor/progress", "--retry-errors", "重试异常块开关", "git push"):
+        require(old not in text, "用户指南含过时步骤 "+old)
 
-    def state(name, count, status):
-        data = dict(year=name, updated=None, tasks={"001": dict(count=count, status=status)})
-        data["totals"] = totals(data)
-        return data
 
-    # Identical block numbers in two workspaces. The shorter block must be
-    # weighted by paper count, not treated as half the total paper count.
-    a, b = state("2026", 300, "done"), state("测试 2027", 100, "running")
-    files = board(a, readme.encode(), [b])
-    first = files["README.md"].decode()
-    require(first.startswith(head + BEGIN) and first.endswith(END + tail), "刷新进度改变了正文")
-    area = first.split(BEGIN)[1].split(END)[0]
-    require("75.00%" in area and "300 / 400 篇" in area, "总进度的篇数或比例错误")
-    require(area.count("<summary>工作区 ") == 2 and area.count("<details>") == 2,
-            "两个工作区应分别可展开")
-    for ws in (a, b):
-        name = ws["year"]
-        path = f"monitor/workspaces/{name}/progress.svg"
-        require(f"工作区 {name}" in area and path in files and quote(path) in area,
-                f"缺少 {name} 的分区进度图或链接")
-    b["tasks"]["001"]["status"] = "done"
-    second = board(b, files["README.md"], [a])["README.md"].decode()
-    require("100.00%" in second and "400 / 400 篇" in second, "切换工作区后未刷新总进度")
-    require(second.startswith(head + BEGIN) and second.endswith(END + tail),
-            "第二次刷新改变了 README 正文")
-    require(board(a, second.encode(), [b])["README.md"] == second.encode(), "相同状态重复刷新产生差异")
+def check_links(path):
+    text=path.read_text()
+    links = re.findall(r"\]\(([^)]+)\)",text) + re.findall(r'<img src="([^"]+)"',text)
+    for link in links:
+        if link.startswith(("https://","http://","#")):
+            continue
+        target = (path.parent / unquote(link.split("#")[0])).resolve()
+        require(target.exists() and ROOT in target.parents, f"链接错误 {link}")
+    for word in ("/Users/", "BEGIN OPENSSH PRIVATE KEY", "BEGIN RSA PRIVATE KEY"):
+        require(word not in text, "发现个人路径或私钥内容")
 
 
 if __name__ == "__main__":
-    version = json.loads((ROOT / "desktop/version.json").read_bytes())
-    check_handoff((ROOT / "AGENTS.md").read_text(encoding="utf-8"), version)
-    print("PASS  交接文档的版本、构建号与发布记录")
-    check_dashboard((ROOT / "README.md").read_text(encoding="utf-8"))
-    print("PASS  分区展开、按篇加权、切换工作区与重复刷新保留正文")
+    version = json.loads((ROOT/"desktop/version.json").read_bytes())
+    check_handoff((ROOT/"AGENTS.md").read_text(),version)
+    check_reader((ROOT/"README.md").read_text())
+    for path in ("AGENTS.md","README.md","server/交接与切换.md","rules/输出格式.md"):
+        check_links(ROOT/path)
+    print("PASS  发布手册、构建号、客户端接入流程、下载入口、图片和文档链接")

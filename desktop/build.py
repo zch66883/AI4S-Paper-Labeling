@@ -1,4 +1,4 @@
-"""Build a local, self-contained user interface. Does not contact a remote."""
+"""Build a local, self-contained desktop client. Does not contact a remote."""
 import json
 import plistlib
 import shutil
@@ -15,6 +15,20 @@ BIN = 'PaperLabeler'
 VERSION = json.loads((DESKTOP / 'version.json').read_bytes())
 
 
+SCRIPTS = ("common", "tunnel", "dbclient", "portal", "monitor", "validate", "run", "worker", "claim")
+RULES = (json.loads((ROOT / "config.json").read_bytes())["rules"], "标注提示词.md", "补标提示词.md")
+
+
+def stage_client(assets):
+    # Only include named, public runtime files. No working directory or device settings.
+    paths = ["config.json", *("scripts/" + name + ".py" for name in SCRIPTS),
+             *("rules/" + name for name in RULES)]
+    for path in paths:
+        target = assets / "client" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, target)
+
+
 def run(*cmd):
     subprocess.run(list(map(str, cmd)), check=True)
 
@@ -29,6 +43,7 @@ def build(destination):
         mac.mkdir(parents=True)
         assets.mkdir()
         shutil.copyfile(DESKTOP / 'updater.py', assets / 'updater.py')
+        stage_client(assets)
         info = dict(CFBundleExecutable=BIN, CFBundleIdentifier=IDENTIFIER,
                     CFBundleName=APP, CFBundleDisplayName=APP, CFBundlePackageType='APPL',
                     CFBundleIconFile='AppIcon', CFBundleShortVersionString=VERSION['version'],
@@ -48,7 +63,7 @@ def build(destination):
             parts.append(binary)
         run('lipo','-create',*parts,'-output',mac/BIN)
         run('codesign','--force','--sign','-','--timestamp=none',bundle)
-        run('codesign','--verify','--strict',bundle)
+        run('codesign','--verify','--strict','--all-architectures',bundle)
         if destination.exists():
             existing = destination / 'Contents' / 'Info.plist'
             if not existing.is_file() or plistlib.loads(existing.read_bytes()).get('CFBundleIdentifier') != IDENTIFIER:

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="/favicon.svg">
+  <title>AI4S · 论文标注</title>
+  <link rel="stylesheet" href="/style.css?v=blocks1">
+  <script defer src="/dashboard.js?v=blocks1"></script>
+</head>
+<body>
+<header>
+  <div class="wrap nav">
+    <div class="brand"><img src="/favicon.svg" width="34" height="34" alt=""><b>AI4S</b><span>论文标注</span></div>
+    <div class="tools">
+      <label for="workspace">工作区</label>
+      <select id="workspace" aria-label="工作区" disabled></select>
+      <button id="refresh" aria-label="刷新" title="刷新">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2-5.4L20 9M20 3v6h-6"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <div id="error" role="alert" hidden></div>
+  <div id="content" hidden>
+    <div class="overview">
+      <section class="card progress">
+        <h1>标注进度</h1>
+        <div class="measure"><strong id="pct"></strong><span id="completed"></span></div>
+        <div id="bar" role="img"></div>
+      </section>
+      <section class="card equipment">
+        <div class="row"><h2>运行设备</h2><span id="online"></span></div>
+        <div id="devices"></div>
+        <svg class="monitor" viewBox="0 0 100 84" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+          <rect x="14" y="8" width="72" height="51" rx="7"/>
+          <path d="M14 47h72M42 60l-3 12m19-12 3 12M32 73h36" stroke-linecap="round"/>
+          <circle cx="50" cy="53" r="1" fill="currentColor"/>
+        </svg>
+      </section>
+    </div>
+    <section class="card gridcard">
+      <div class="grid-header">
+        <h2>分块状态</h2>
+        <div id="filters" role="group" aria-label="按状态突出显示"></div>
+      </div>
+      <div id="blocks" role="group" aria-label="分块状态图"></div>
+      <output id="info" hidden></output>
+    </section>
+  </div>
+</main>
+</body>
+</html>

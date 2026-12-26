@@ -1,22 +1,18 @@
-"""Offline only. Local file transport, isolated copies and fake model subprocesses."""
+"""Label compatibility, order, split, validation and synthetic model output. No service."""
 import json
-import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
-ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PYTHONPATH", "AI4S_SCHEDULER_FD"))}
-ENV.update(GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-           GIT_TERMINAL_PROMPT="0", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
 FAKE = r'''#!/usr/bin/env python3
 import json, pathlib, sys, time, os
 argv = sys.argv
+if argv[1:] == ["login", "status"]:
+    sys.exit(0)
 assert argv[1] == "exec" and "--no-subagents" in argv and "--no-read-memories" in argv
 assert argv[argv.index("-m")+1] == "gpt-6.3-astra" and argv[argv.index("--effort")+1] == "low"
 data = sys.stdin.buffer.read().decode()
@@ -47,6 +43,11 @@ if test in ("quota","wait"):
     time.sleep(30)
 if test=="slow":
     time.sleep(1.5)
+if test=="flaky":
+    mark=local/("attempted-"+ticket["batch"])
+    if ticket["batch"]=="002" or (ticket["batch"]=="001" and not mark.exists()):
+        mark.touch()
+        rows=[]
 if test=="bad11":
     rows=rows[11:]
 if test=="bad10" and attempt==1:
@@ -60,95 +61,6 @@ for i, *_ in reversed(rows):
 out.write_text("解释不参与解析\n"+"\n".join(records)+"\n", encoding="utf-8")
 print(json.dumps(dict(type="turn.completed",usage=dict(input_tokens=2,output_tokens=1))))
 '''
-RACE = '''
-import sys, time
-from pathlib import Path
-sys.path.insert(0,"scripts")
-import run
-from sync import Repo
-gate, device = sys.argv[1:]
-original = Repo.commit
-def race(self, base, files, title):
-    c = original(self, base, files, title)
-    if not hasattr(self, "waited"):
-        self.waited = True
-        Path(gate, device).write_text(base)
-        until = time.monotonic() + 20
-        while not all(Path(gate, d).exists() for d in ("A","B")):
-            if time.monotonic()>until: raise TimeoutError("race barrier")
-            time.sleep(.03)
-    return c
-Repo.commit = race
-sys.argv = ["run.py","--execute","--device",device,"--workers","4","--blocks","4"]
-sys.exit(run.main())
-'''
-
-
-def invoke(cwd, *cmd, expected=0):
-    p = subprocess.run(cmd, cwd=cwd, env=ENV, capture_output=True, timeout=90)
-    if p.returncode != expected:
-        raise RuntimeError(str(cmd[:2])+"\n"+p.stdout.decode() + p.stderr.decode())
-    return p.stdout.decode()
-
-
-def fixture(wd, count=5304):
-    src = wd/"source"
-    src.mkdir()
-    for folder in ("rules", "scripts"):
-        shutil.copytree(ROOT/folder, src/folder, ignore=shutil.ignore_patterns("__pycache__"))
-    for f in ("config.json", ".gitignore", ".gitattributes", "README.md"):
-        shutil.copy2(ROOT/f, src/f)
-    fake = wd/"mock-worker"
-    fake.write_text(FAKE, encoding="utf-8")
-    fake.chmod(0o700)
-    p = src/"scripts/run.py"
-    code = p.read_text()
-    p.write_text(code[:code.index("def codex_executable():")] +
-                 "def codex_executable():\n    return " + repr(str(fake)) + "\n\n" + code[code.index("def quota_error("):])
-    p = src/"scripts/sync.py"
-    p.write_text(p.read_text().replace("min_gap = 11", "min_gap = 0"))
-    f=wd/"synthetic.jsonl"
-    f.write_text("".join(json.dumps(dict(id=(i if i%3 else "duplicate"),
-                                      **({"extra":"sample_title"} if i%2 else {"abstract":f"fake_abstract {i}"})))
-                         +"\n" for i in range(count)))
-    invoke(src,PYTHON,"scripts/split.py","--create",str(f))
-    invoke(src,PYTHON,"scripts/monitor.py","--init")
-    invoke(src,PYTHON,"scripts/run.py")
-    invoke(src,"git","init","-q","-b","main")
-    invoke(src,"git","add",".")
-    commit(src)
-    origin=wd/"remote.git"
-    invoke(wd,"git","clone","-q","--bare",str(src),str(origin))
-    invoke(origin,"git","config","uploadpack.allowFilter","true")
-    invoke(origin,"git","config","uploadpack.allowAnySHA1InWant","true")
-    invoke(src,"git","remote","add","origin",origin.as_uri())
-    return src, origin
-
-
-def commit(src):
-    invoke(src,"git","-c","user.email=offline@example.invalid","-c","user.name=Offline","commit","-qm","fixture")
-
-
-def partial(origin, local):
-    invoke(local.parent,"git","clone","-q","--filter=blob:none","--sparse","--single-branch",
-           "--branch","main","--no-tags",origin.as_uri(),str(local))
-    invoke(local,"git","sparse-checkout","set","--no-cone","/*","!/*/","/rules/","/scripts/")
-
-
-def test_read_retry():
-    from unittest.mock import patch
-    sys.path.insert(0, str(ROOT/"scripts"))
-    from sync import git
-    lost = subprocess.CompletedProcess([], 128, b"", b"LibreSSL SSL_connect: SSL_ERROR_SYSCALL")
-    denied = subprocess.CompletedProcess([], 128, b"", b"Authentication failed")
-    ok = subprocess.CompletedProcess([], 0, b"ok", b"")
-    for cmd, replies in [("cat-file", [lost, ok]), ("fetch", [lost, lost, ok]),
-                         ("fetch", [lost]*3), ("fetch", [denied]), ("push", [lost])]:
-        with patch("sync.sync_log"), patch("sync.time.sleep"), \
-                patch("sync.subprocess.run", side_effect=replies) as run:
-            assert git(cmd, check=False) is replies[-1]
-            assert run.call_count == len(replies)
-    print("PASS  临时网络故障只重试读取，写入与认证失败不重复执行", flush=True)
 
 
 def test_article_types():
@@ -276,194 +188,38 @@ def test_jsonl():
     print("PASS  首标和补标保留全部字段、缺失和重复 ID、错行、乱序、0/1/10/11 篇边界",flush=True)
 
 
-def test(wd):
-    src,origin=fixture(wd)
-    a,b,gate=wd/"a",wd/"b",wd/"gate"
-    gate.mkdir()
-    def show(path,ref="main"):
-        return invoke(origin,"git","show",ref+":"+path)
-    def read():
-        return json.loads(show("monitor/progress.json"))
-    def listing(local):
-        return json.loads(invoke(local,PYTHON,"scripts/monitor.py","--workspaces"))
-    def cached(local,kind="data"):
-        tree = invoke(origin,"git","ls-tree","-r","main","--",kind+"/2026")
-        ids={l.split()[2]:Path(l.split()[-1]).stem for l in tree.splitlines() if l.endswith(".jsonl")}
-        have=invoke(local,"git","cat-file","--batch-all-objects","--batch-check=%(objectname)")
-        return {ids[obj] for obj in have.splitlines() if obj in ids}
-    def mode(local,name):
-        (local/".local").mkdir(exist_ok=True)
-        (local/".local/mode").write_text(name)
-    def app(local, *args, expected=0):
-        return invoke(local,PYTHON,"scripts/worker.py",*args,expected=expected)
-    def wait(local,check,timeout=40):
-        end=time.monotonic()+timeout
-        while not check():
-            if time.monotonic()>end:
-                raise TimeoutError(app(local,"status"))
-            time.sleep(.15)
-    def done(local):
-        wait(local,lambda: "已停止" in app(local,"status"))
-        r=json.loads((local/".local/run-state.json").read_bytes())
-        assert r["phase"]=="finished",app(local,"status")
-        return r
-    for local in (a,b):
-        partial(origin,local)
-        assert not (local/"data").exists()
-        assert listing(local)[0]["count"]==5304
-        assert not cached(local)
-    # Provision another workspace remotely, after both thin clients were cloned.
-    f=wd/"small"
-    f.write_text('{"id":"S","metadata":{"topics":["test"]}}\n')
-    name="测试 2027"
-    invoke(src,PYTHON,"scripts/split.py","--workspace",name,"--create",str(f))
-    invoke(src,PYTHON,"scripts/monitor.py","--workspace",name,"--init")
-    invoke(src,"git","add",".")
-    commit(src)
-    invoke(src,"git","push","-q","origin","main")
-    assert [x["name"] for x in listing(a)]==["2026",name] and not cached(a)
-    assert len(listing(src))==2
-    app(src,"start","--workspace",name,"--workers","4","--blocks","1")
-    assert done(src)["completed"]==1
-    assert listing(a)[1]["completed"]==1
-    assert read()["totals"]["done"]["papers"]==0
-    assert json.loads(show("results/"+name+"/001.jsonl"))["id"]=="S"
-    print("PASS  本地没有 data，仍能发现远端新增工作区，分区进度与结果独立，完整副本和部分克隆均可用",flush=True)
-    ps=[subprocess.Popen([PYTHON,"-c",RACE,str(gate),device],cwd=local,env=ENV,
-                         stdout=subprocess.PIPE,stderr=subprocess.STDOUT) for local,device in [(a,"A"),(b,"B")]]
-    for p in ps:
-        log=p.communicate(timeout=90)[0].decode()
-        assert p.returncode==0, log
-    assert (gate/"A").read_bytes()==(gate/"B").read_bytes()
-    s=read()
-    assert s["totals"]["done"]==dict(batches=8,papers=4000)
-    for local,device in [(a,"A"),(b,"B")]:
-        assigned={n for n,t in s["tasks"].items() if t.get("device")==device}
-        assert len(assigned)==4 and not cached(local) and not cached(local,"results")
-        assert not list((local/".local").glob("*/ticket.json"))
-        assert {p.read_text() for p in (local/".local").glob("started-*")} == assigned
-    assert not invoke(a,"git","status","--porcelain")
-    assert "4,001 / 5,305" in show("monitor/progress.svg")
-    assert "4,000 / 5,304" in show("monitor/workspaces/2026/progress.svg")
-    print("PASS  多机竞争、各取 4 块、总进度和工作区进度",flush=True)
-    for n,k in (("bad10",1),("bad11",0),("repeat",0)):
-        mode(a,n)
-        app(a,"start","--workers","4","--blocks","1")
-        live=done(a)
-        assert live["issued"]==1 and live["completed"]==k,live
-    assert read()["totals"]["error"]["batches"]==2
-    assert read()["totals"]["done"]["papers"]==4500
-    rows=[json.loads(x) for x in show("results/2026/009.jsonl").splitlines()]
-    assert rows[0]==dict(id=4000,fixed=["研究论文","AI","机器学习"],dynamic=["研究1"])
-    assert rows[-1]["id"]==4499
-    app(a,"start")
-    assert done(a)["issued"]==0
-    mode(a,"bad11")
-    app(a,"start","--retry-errors")
-    assert done(a)["failed"]==2 # An error produced in this run is not retried.
-    mode(a,"normal")
-    app(a,"start","--retry-errors")
-    assert done(a)["completed"]==2
-    assert read()["totals"]["done"]["papers"]==5304
-    assert "100.00%" in show("monitor/progress.svg")
-    assert len(show("results/2026/011.jsonl").splitlines())==304
-    print("PASS  真正的脚本仅补 10 行，11 行和补标失败转异常，按开关整块重领，尾块 304 篇",flush=True)
-    path="results/2026/001.jsonl"
-    old=show(path)
-    other_result=show("results/"+name+"/001.jsonl")
-    attempts=read()["attempts"]
-    mode(a,"revised")
-    replace=[PYTHON,"scripts/run.py","--workspace","2026","--device","A","--replace-block","001","--execute"]
-    invoke(a,*replace)
-    new=show(path)
-    assert new!=old and "复核1" in new and read()["attempts"]==attempts+1
-    assert read()["totals"]["done"]["papers"]==5304
-    mode(a,"bad11")
-    invoke(a,*replace,expected=1)
-    assert show(path)==new and read()["tasks"]["001"]["status"]=="error"
-    assert read()["totals"]["done"]["papers"]==4804
-    mode(b,"normal")
-    app(b,"start","--retry-errors")
-    assert done(b)["completed"]==1 and show(path)==old
-    assert show("results/"+name+"/001.jsonl")==other_result
-    mode(a,"missing")
-    invoke(a,PYTHON,"scripts/run.py","--device","A","--workspace",name,"--replace-block","001",
-           "--execute",expected=1)
-    t=json.loads(show("monitor/workspaces/"+name+"/progress.json"))["tasks"]["001"]
-    assert t["status"]=="error" and show("results/"+name+"/001.jsonl")==other_result
-    assert json.loads(show("monitor/usage/"+name+"/001-"+t["claim"]+".json"))["calls"]==1
-    print("PASS  有效新结果替换同名文件，失败保留旧文件，跨区隔离，未生成文件直接异常",flush=True)
-    # Fresh local-only remote for close, stop, quota, and expired leases.
-    other=wd/"lifecycle"
-    other.mkdir()
-    src,origin=fixture(other,2000)
-    a=other/"client"
-    partial(origin,a)
-    mode(a,"quota")
-    app(a,"start","--workers","3","--blocks","3")
-    r=done(a)
-    assert r["reason"]=="quota" and r["failed"]==3,r
-    s=read()
-    assert all(s["tasks"][b]["reason"]=="quota_exhausted" for b in ("001","002","003"))
-    mode(a,"slow")
-    app(a,"start","--workers","1","--retry-errors")
-    wait(a,lambda:read()["tasks"]["004"]["status"]=="running")
-    app(a,"start",expected=1)
-    app(a,"stop")
-    r=done(a)
-    assert r["completed"]==1 and r["reason"]=="stopped",r
-    mode(a,"wait")
-    prev=set((a/".local").glob("started-*"))
-    owner=subprocess.Popen([PYTHON,"-c","import time;time.sleep(60)"],env=ENV)
-    try:
-        app(a,"start","--workers","2","--retry-errors","--owner-pid",str(owner.pid))
-        wait(a,lambda:len(set((a/".local").glob("started-*"))-prev)==2)
-    finally:
-        owner.terminate()
-        owner.wait()
-    assert done(a)["reason"]=="app_closed"
-    assert sum(r.get("reason")=="app_closed" for r in read()["tasks"].values())==2
-    assert read()["totals"]["done"]["papers"]==500
-    for path in (set((a/".local").glob("started-*"))-prev):
-        try: os.kill(int(path.name.split("-")[1]),0)
-        except ProcessLookupError: pass
-        else: raise AssertionError("子进程未退出")
-    print("PASS  额度耗尽中断本机全部会话，停止按钮让在途块完成，关闭应用终止子进程并标记异常",flush=True)
-    invoke(a,PYTHON,"-c",'''
-import sys,time
-sys.path.insert(0,"scripts")
-from sync import Repo
-from claim import reserve,finish,heartbeat
-with Repo("2026") as repo:
-    _,s=repo.snapshot()
-    allow={b:t["claim"] for b,t in s["tasks"].items() if t["status"]=="error"}
-    t=reserve(repo,"old",1,eligible=allow)[0]
-    before=time.time
-    time.time=lambda:before()+180
-    heartbeat(repo,[t])
-    time.time=lambda:before()+610
-    assert not heartbeat(repo)
-    time.time=lambda:before()+790
-    assert heartbeat(repo)==[t["batch"]]
-    time.time=before
-    _,s=repo.snapshot()
-    b=t["batch"]
-    assert s["tasks"][b]["reason"]=="device_offline"
-    newer=reserve(repo,"new",1,eligible={b:t["claim"]})[0]
-    assert finish(repo,[dict(ticket=t,error="late")])=={b:"stale"}
-    assert finish(repo,[dict(ticket=newer,error="bad")])=={b:"error"}
-    assert not reserve(repo,"old",1,eligible={b:t["claim"]})
-''')
-    print("PASS  心跳续期、失联异常、拒绝过期回执与旧异常重领",flush=True)
+def test_split():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for folder in ["rules", "scripts"]:
+            shutil.copytree(ROOT/folder, root/folder)
+        shutil.copyfile(ROOT/"config.json", root/"config.json")
+        source = root/"workset.jsonl"
+        rows = [json.dumps({"id": i}).encode() + b"\n" for i in range(1003)]
+        source.write_bytes(b"".join(rows))
+        def run(*args):
+            return json.loads(subprocess.check_output([PYTHON, "-B", "scripts/split.py", *args], cwd=root))
+        assert run("--create", source)["blocks"] == 3
+        assert run("--verify", "--source", source)["papers"] == 1003
+        from common import dump, sha
+        ws = root/"data"/"stripe"
+        ws.mkdir()
+        entries = {}
+        for i in range(3):
+            body = b"".join(rows[i::3])
+            b = f"{i+1:03}"
+            (ws/(b+".jsonl")).write_bytes(body)
+            entries[b] = dict(first=i+1, stride=3, bytes=len(body), count=len(rows[i::3]), sha256=sha(body))
+        (ws/"manifest.json").write_bytes(dump(dict(year="stripe", size=500, layout="stripe-v1",
+                    count=len(rows), source_sha256=sha(source.read_bytes()), batches=entries)))
+        assert run("--workspace", "stripe", "--verify", "--source", source)["papers"] == 1003
+        assert not (root/".git").exists()
+    print("PASS  顺序分块、末块与历史交错布局均可逐字节还原")
 
 
-if __name__=="__main__":
-    if not __debug__:
-        raise RuntimeError("请勿使用 python -O 运行测试")
-    test_read_retry()
+if __name__ == "__main__":
     test_article_types()
     test_dynamic_labels()
     test_lab_labels()
     test_jsonl()
-    with tempfile.TemporaryDirectory() as tmp:
-        test(Path(tmp))
+    test_split()

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Install in the project Compose root next to admin-tools/ and access/.
+set -eu
+umask 077
+cd "$(dirname "$0")"
+exec /usr/bin/python3 -I -B admin-tools/server/devices.py --keys /etc/ssh/ai4s-paper "$@"

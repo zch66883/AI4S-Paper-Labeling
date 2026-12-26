@@ -1,140 +1,137 @@
-"""Inject transport faults into the real scheduler against a local file-only remote."""
+"""Network, stop, auth, lost-lease and quota exercises on ephemeral loopback services."""
+from contextlib import contextmanager
 import json
+import subprocess as sp
+import sys
 import tempfile
-from pathlib import Path
-from offline import PYTHON, fixture, partial, invoke
+import time
+from database import Client, check, cluster, local_api, scalar
 
 
-SCENARIO = r'''
-import json, subprocess, sys, time
-from pathlib import Path
-from types import SimpleNamespace
-sys.path.insert(0, "scripts")
-import run, sync
-from sync import Repo, NetworkError, NetworkTimeout
+def wait_until(condition, seconds=15):
+    deadline=time.monotonic()+seconds
+    while not condition():
+        if time.monotonic()>deadline:
+            raise TimeoutError("fixture timed out")
+        time.sleep(.03)
 
-case = sys.argv.pop()
-state = Path(".local/run-state.json")
-real_git = Repo.git
-real_fetch = Repo.fetch
-real_load = Repo.load_batch
-pushes = []
-dropped = False
-loaded = 0
-# Accelerate only the retry clock. Keep subprocesses, leases and Git real.
-clock = [0.0]
-def sleep(seconds):
-    clock[0] += max(seconds, .01)
-sync.time = SimpleNamespace(time=time.time, monotonic=lambda: clock[0], sleep=sleep)
 
-def fetch(self):
-    global dropped
-    if case=="timeout":
-        raise NetworkError("temporary")
-    if case=="stop_wait":
-        if json.loads(state.read_bytes())["phase"]=="waiting":
-            Path(".local/STOP-repair").touch()
-        raise NetworkError("temporary")
-    if case=="lost_ack" and len(pushes)==1 and not dropped:
-        dropped=True
-        raise NetworkError("cannot check the accepted claim yet")
-    return real_fetch(self)
+def state(c):
+    path=c.local/"run-state.json"
+    return json.loads(path.read_bytes()) if path.exists() else {}
 
-def load(self,base,b):
-    global loaded
-    loaded+=1
-    if case=="download" and loaded==1:
-        raise NetworkError("missing connection")
-    return real_load(self,base,b)
 
-def git(self,*args,**kwargs):
-    if args[0]!="push":
-        return real_git(self,*args,**kwargs)
-    pushes.append(args[-1])
-    if case=="rejected" and len(pushes)==2:
-        return subprocess.CompletedProcess([],128,b"",b"fatal: connection reset by peer")
-    if case=="expired" and len(pushes)==2:
-        sync.time.time=lambda:time.time()+610
-        raise subprocess.TimeoutExpired("git push",1)
-    if case=="result_timeout" and len(pushes)>=2:
-        raise subprocess.TimeoutExpired("git push",1)
-    result=real_git(self,*args,**kwargs)
-    if case=="lost_ack" and len(pushes) in (1,2):
-        raise subprocess.TimeoutExpired("git push",1)
-    return result
+@contextmanager
+def setup(db, port, n=2):
+    with check.fixture(db, n, width=4) as (name, _, keys), tempfile.TemporaryDirectory() as td:
+        c=Client(td,port,name)
+        c.authorize(keys[0])
+        yield c, name
+        c.clean()
 
-Repo.git,Repo.fetch,Repo.load_batch = git,fetch,load
-sys.argv=["run.py","--execute","--device","repair","--workers","1","--blocks","1"]
-rc=run.main()
-result=json.loads(state.read_bytes())
-assert result["phase"]=="finished",result
-if case in ("timeout","result_timeout"):
-    assert rc==1 and result["reason"]=="network_timeout" and 300<=clock[0]<301,(clock,result)
-    assert (not pushes if case=="timeout" else result["failed"]==1)
-elif case=="stop_wait":
-    assert rc==0 and result["reason"]=="stopped" and not pushes and clock[0]<20
-elif case=="expired":
-    assert rc==1 and result["failed"]==1 and result["reason"]=="limit"
-else:
-    assert rc==0 and result["issued"]==result["completed"]==1,result
-    if case=="lost_ack": assert dropped and len(pushes)==2
-    if case=="download": assert loaded==2
-    if case=="rejected": assert len(pushes)==3
-'''
 
-def test_recovery(wd):
-    src,origin=fixture(wd,5000)
-    local=wd/"client"
-    partial(origin,local)
-    cache=local/".local"
-    cache.mkdir()
-    def ledger():
-        return json.loads(invoke(origin,"git","show","main:monitor/progress.json"))
-    def exercise(case):
-        log=invoke(local,PYTHON,"-c",SCENARIO,case)
-        assert "暂停领取" in log,log
-        if case in ("lost_ack","download","rejected"):
-            assert "连接已恢复" in log,log
+@contextmanager
+def fast_run(c, timeout=.35):
+    code = f"""import sys
+sys.path.insert(0, 'scripts')
+import dbclient, run
+dbclient.RECOVERY_SECONDS={timeout}
+run.HEARTBEAT=.15
+sys.exit(run.main())
+"""
+    with sp.Popen([sys.executable, "-B", "-c", code, "--workspace", c.ws, "--execute", "--workers", "2",
+                   "--blocks", "2"], cwd=c.root, env=c.env, stdout=sp.PIPE,stderr=sp.STDOUT) as proc:
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=8)
 
-    (cache/"mode").write_text("disconnect")
-    invoke(local,PYTHON,"scripts/run.py","--execute","--device","two-slots","--workers","2",
-           "--blocks","3",expected=1)
-    s=ledger()
-    assert [s["tasks"][b]["status"] for b in ("001","002","003")]==["error","done","done"]
-    assert s["attempts"]==3
-    print("PASS  单会话断开只影响 001，继续完成 002 和 003，无整块自动重跑",flush=True)
-    (cache/"mode").write_text("login")
-    invoke(local,PYTHON,"scripts/run.py","--execute","--device","single","--workers","1",
-           "--blocks","2",expected=1)
-    assert ledger()["attempts"]==4
-    assert json.loads((cache/"run-state.json").read_bytes())["reason"]=="error"
-    (cache/"mode").write_text("normal")
-    exercise("timeout")
-    exercise("stop_wait")
-    (cache/"STOP-repair").unlink()
-    assert ledger()["attempts"]==4
-    print("PASS  登录错误停领、模拟 300 秒持续断网、等待中主动停止",flush=True)
-    for i,case in enumerate(("lost_ack","download","rejected"),5):
-        exercise(case)
-        s=ledger()
-        assert s["attempts"]==i and s["tasks"][f"{i:03d}"]["status"]=="done"
-        assert s["totals"]["running"]["batches"]==0
-        assert len(list(cache.glob("started-*")))==i
-        assert not (cache/s["tasks"][f"{i:03d}"]["claim"]).exists()
-    print("PASS  已接受领取及结果但回执丢失、下载中断、未送达重新提交，不多领不重标",flush=True)
-    exercise("expired")
-    s=ledger()
-    assert s["tasks"]["008"]["reason"]=="device_offline"
-    assert (cache/s["tasks"]["008"]["claim"]/"answer-1.jsonl").is_file()
-    assert not invoke(origin,"git","ls-tree","main","--","results/2026/008.jsonl")
-    exercise("result_timeout")
-    s=ledger()
-    assert s["tasks"]["009"]["status"]=="running" and s["tasks"]["010"]["status"]=="pending"
-    assert not invoke(origin,"git","ls-tree","main","--","results/2026/009.jsonl")
-    assert (cache/s["tasks"]["009"]["claim"]/"answer-1.jsonl").is_file()
-    print("PASS  恢复时已过期不交结果，持续无法提交只等一个窗口，保留远程租约待超时",flush=True)
+
+def test_expiry(db, port):
+    with setup(db, port) as (c, name):
+        c.mode("slow")
+        with fast_run(c, timeout=6) as proc:
+            wait_until(lambda: len(list(c.local.glob("started-*")))==2)
+            db.execute("update tasks set t=jsonb_set(t,'{until}','1') where ws=%s and batch='001'", (name,))
+            db.commit()
+            output=proc.communicate(timeout=15)[0].decode()
+            assert proc.returncode==1 and "stale" in output,output
+        assert state(c)["failed"]==1 and state(c)["completed"]==1
+        assert db.execute("select batch,state from tasks where ws=%s order by batch",(name,)).fetchall()==[
+            ("001","pending"),("002","done")]
+        assert scalar(db,"select batch from results where ws=%s",name)=="002"
+    print("PASS  一个领取号过期，只停止对应会话，另一块正常提交")
+
+
+def test_stop(db,port,proxy):
+    for drop in (False,True):
+        with setup(db,port) as (c,name):
+            c.mode("slow")
+            if drop:
+                proxy.drop={"claim"}
+            c.call("worker","start","--workspace",name,"--workers","1","--blocks","2")
+            if drop:
+                wait_until(lambda:state(c).get("phase")=="waiting")
+            else:
+                wait_until(lambda:len(list(c.local.glob("started-*")))==1)
+            assert "已有调度器" in c.call("worker","start","--workspace",name,expected=1)
+            assert "不再补领" in c.call("worker","stop")
+            wait_until(lambda:state(c).get("phase")=="finished")
+            details=state(c)
+            assert details["reason"]=="stopped" and details["issued"]==details["completed"]==1,details
+            assert scalar(db,"select count(*) from requests where ws=%s",name)==1
+            assert scalar(db,"select count(*) from tasks where ws=%s and state='pending'",name)==1
+            assert not list(c.local.glob("*/ticket.json"))
+            assert not proxy.drop
+    print("PASS  本机互斥、停止领取、领取回执遗失后仍能找回任务并完成收尾")
+
+
+def test_timeout(db,port,proxy):
+    for action in ("snapshot","finish"):
+        with setup(db,port) as (c,name):
+            proxy.fail={action}
+            try:
+                with fast_run(c, timeout=.7) as proc:
+                    output=proc.communicate(timeout=15)[0].decode()
+                    assert proc.returncode==1 and "连接中断" in output,output
+                assert state(c)["reason"]=="network_timeout"
+                assert not scalar(db, "select count(*) from results where ws=%s",name)
+                assert scalar(db, "select count(*) from requests where ws=%s",name)==int(action=="finish")
+                assert len(list(c.local.glob("*/ticket.json")))==(2 if action=="finish" else 0)
+            finally:
+                proxy.fail.clear()
+    print("PASS  连接持续超时停机，未获提交确认时保留回执，不切回 Git")
+
+
+def test_errors(db,port):
+    with setup(db,port) as (c,name):
+        file = c.local/"database.json"
+        file.chmod(0o644)
+        assert "权限过宽" in c.run("--blocks","1",expected=2)
+        file.chmod(0o600)
+        c.authorize("bad"*15)
+        msg = c.run("--blocks","1",expected=2)
+        assert "未获授权" in msg and "bad" not in msg
+        assert scalar(db,"select count(*) from requests where ws=%s",name)==0
+    with setup(db,port) as (c,name):
+        (c.bin/"codex").write_text("#!/bin/sh\nexit 1\n")
+        assert "codex login" in c.call("worker","start","--workspace",name,expected=1)
+        assert scalar(db,"select count(*) from requests where ws=%s",name)==0
+    for mode, expected, finished in (("quota","quota",0),("login","error",0),("disconnect","limit",1)):
+        with setup(db,port) as (c,name):
+            c.mode(mode)
+            c.run("--workers","2","--blocks","2",expected=1)
+            assert state(c)["reason"]==expected and state(c)["completed"]==finished,state(c)
+            assert not scalar(db,"select count(*) from tasks where ws=%s and state='running'",name)
+    print("PASS  凭证权限与撤销、全局额度耗尽、模型登录错误、单会话中断")
 
 
 if __name__=="__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        test_recovery(Path(tmp))
+    with cluster() as (socketdir,db), local_api(socketdir) as (port,proxy):
+        test_expiry(db,port)
+        test_timeout(db,port,proxy)
+        test_errors(db,port)
+        test_stop(db,port,proxy)
+        assert scalar(db,"select count(*) from workspaces")==0

@@ -1,0 +1,59 @@
+name: ai4s_paper
+x-log: &logs
+  driver: json-file
+  options: {max-size: "4m", max-file: "3"}
+services:
+  db:
+    image: public.ecr.aws/docker/library/postgres:16-alpine
+    pull_policy: never
+    restart: unless-stopped
+    logging: *logs
+    cpus: 0.40
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 80
+    stop_grace_period: 60s
+    shm_size: 64m
+    environment:
+      POSTGRES_DB: ai4s
+      POSTGRES_PASSWORD_FILE: /run/secrets/db
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --data-checksums
+    command: ["postgres","-c","shared_buffers=64MB","-c","work_mem=2MB","-c","maintenance_work_mem=32MB","-c","max_connections=20","-c","max_wal_size=512MB","-c","max_parallel_workers_per_gather=0","-c","log_parameter_max_length_on_error=0"]
+    volumes:
+      - ./database:/var/lib/postgresql/data
+      - ./secrets/db:/run/secrets/db:ro
+    networks: [private]
+    healthcheck:
+      test: ["CMD","pg_isready","-U","postgres","-d","ai4s"]
+      interval: 15s
+      timeout: 4s
+      retries: 6
+  api:
+    image: ai4s-paper-api:2.0-local
+    pull_policy: never
+    depends_on:
+      db: {condition: service_healthy}
+    cpus: 0.30
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 64
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logs
+    volumes:
+      - ./app:/app:ro
+      - ./secrets/worker:/run/secrets/worker:ro
+      - ./secrets/viewer:/run/secrets/viewer:ro
+    ports: ["127.0.0.1:18080:8000"]
+    networks: [front, private]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=4).read()"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+networks:
+  front: {}
+  private: {internal: true}
