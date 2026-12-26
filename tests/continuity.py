@@ -1,6 +1,7 @@
 """Black-box recovery checks against isolated Postgres and a loopback API, without real CLI usage."""
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -143,10 +144,66 @@ def durable(db,port,proxy):
             assert proxy.log.count("finish")==int(case=="before"),proxy.log
             assert scalar(db,"SELECT count(*) FROM results WHERE ws=%s",name)==(
                 2 if case=="taken" else 0 if case=="expired" else 1)
+            archived = list((c.local/"unsubmitted").glob("*.json"))
+            if case in ("taken", "expired"):
+                assert len(archived) == 1 and archived[0].read_bytes() == raw
+                assert not archived[0].stat().st_mode & 0o077
+            else:
+                assert not archived
             if case=="taken":
                 assert scalar(db,"SELECT dig FROM results WHERE ws=%s AND batch='001'",name)==saved
             no_papers(c)
     print("PASS  提交前崩溃、已入库回执丢失、他机接手、过期不补交、文件损坏拒交、只恢复不领取")
+
+
+def archive_six(db,port,proxy):
+    with check.fixture(db,6,width=300) as (name,_,keys), tempfile.TemporaryDirectory() as td:
+        c=Client(td,port,name)
+        c.authorize(keys[0])
+        outbox=c.local/"outbox"
+        archive=c.local/"unsubmitted"
+        proxy.fail.add("finish")
+        try:
+            with exercise(c,"--workers","6","--blocks","6",extra="dbclient.RECOVERY_SECONDS=10") as proc:
+                wait_until(lambda:len(list(outbox.glob("*.json")))==6)
+                proc.kill()
+                proc.wait(timeout=5)
+        finally:
+            proxy.fail.clear()
+        staged={p.name:p.read_bytes() for p in outbox.glob("*.json")}
+        db.execute("UPDATE tasks SET t=jsonb_set(t,'{until}','1') WHERE ws=%s",(name,))
+        db.commit()
+        (c.bin/"codex").unlink()
+        proxy.log.clear()
+        # A foreign path may not cause data loss. Then model a crash after link().
+        archive.symlink_to(c.bin)
+        assert "未提交结果目录异常" in c.call("worker","recover",expected=1)
+        archive.unlink()
+        assert len(list(outbox.glob("*.json"))) == 6
+        archive.mkdir(mode=0o700)
+        first=sorted(staged)[0]
+        (archive/first).write_text("do not overwrite")
+        assert "已存在" in c.call("worker","recover",expected=1)
+        assert (outbox/first).read_bytes()==staged[first]
+        assert (archive/first).read_text()=="do not overwrite"
+        (archive/first).unlink()
+        os.link(outbox/first,archive/first)
+        c.call("worker","recover")
+        c.call("worker","recover")
+        assert not list(outbox.glob("*.json"))
+        assert {p.name:p.read_bytes() for p in archive.glob("*.json")}==staged
+        assert set(proxy.log)=={"snapshot"} and not scalar(db,"SELECT count(*) FROM results WHERE ws=%s",name)
+        proxy.log.clear()
+        rows=c.call("worker","archived").splitlines()
+        assert len(rows)==6 and sum(int(row.split()[2]) for row in rows)==1800
+        dest=c.root/"review.jsonl"
+        args=["archived","--claim",Path(first).stem,"--output",str(dest)]
+        c.call("worker",*args)
+        assert not dest.stat().st_mode & 0o077
+        assert [json.loads(x) for x in dest.read_bytes().splitlines()]==json.loads(staged[first])["data"]["report"]["items"]
+        c.call("worker",*args,expected=1)
+        assert not proxy.log and (archive/first).read_bytes()==staged[first]
+        print("PASS  6 个过期块 1800 篇逐字节归档，冲突、崩溃不丢失，离线导出不重领、不上传、不覆盖")
 
 
 def stop_rules(db,port):
@@ -325,6 +382,7 @@ if __name__=="__main__":
     policy()
     with cluster() as (sock,db), local_api(sock) as (port,proxy):
         durable(db,port,proxy)
+        archive_six(db,port,proxy)
         stop_rules(db,port)
         isolated_errors(db,port)
         retries(db,port)

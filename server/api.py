@@ -106,11 +106,24 @@ def digest(obj):
         del data["errors_only"]
     return sha(json.dumps(data,sort_keys=True,allow_nan=False,separators=(',',':')).encode())
 
+@app.get('/v1/access')
+def workspace_access(key=Depends(fingerprint)):
+    """Only additional grants for this token. Never expose other tokens or their digests."""
+    with workers.connection() as db:
+        row = db.execute("""SELECT device, ARRAY(
+            SELECT ws FROM automatic_access WHERE fingerprint=c.fingerprint ORDER BY ws DESC
+        ) AS workspaces FROM credentials c WHERE fingerprint=%s""", (key,)).fetchone()
+        check(row, 403, 'invalid credential')
+        return row
+
+
 @contextmanager
 def access(ws,key,identity=None):
     with workers.connection() as db:
         a=db.execute("""select w.identity, w.enabled,c.device from workspaces w
-            join credentials c on w.name=c.ws where w.name=%s and c.fingerprint=%s""",(ws,key)).fetchone()
+            join (select fingerprint,ws,device from credentials
+                  union all select fingerprint,ws,device from automatic_access) c
+            on w.name=c.ws where w.name=%s and c.fingerprint=%s""",(ws,key)).fetchone()
         check(a,403,'invalid credential')
         check(a['enabled'],409,'workspace is read-only')
         if identity is not None:check(identity==a['identity'],409,'workspace version mismatch')

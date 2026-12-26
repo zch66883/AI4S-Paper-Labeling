@@ -15,8 +15,9 @@ import threading
 from pathlib import Path
 
 from common import CONFIG, LOCAL, YEAR, dump, require, save, sha
-from dbclient import AccessDenied, Database, NetworkError, NetworkTimeout, entries, listing
+from dbclient import AccessDenied, Database, NetworkError, NetworkTimeout, additional, device_entry, entries, listing
 import resilience as policy
+from tunnel import ensure_tunnel
 from validate import InputRejected, PaperTooLong, annotate, inputs
 
 LOCK = LOCAL / "scheduler.lock"
@@ -319,10 +320,13 @@ def flush_pending(attach=None, *, only=None):
         ticket = data["report"]["ticket"]
         if only is not None and name != only:
             continue
-        if name not in assigned:
+        # On a new workspace, match the original device and credential locally
+        # before contacting the server. Snapshot and finish both recheck the grant.
+        entry = assigned.get(name) if name in assigned else device_entry(assigned)
+        if entry is None:
             unmatched = True
             continue
-        service = services[name][0] if name in services else Database(name)
+        service = services[name][0] if name in services else Database(name, entry=entry)
         if service.device != data["device"] or sha(service.token.encode()) != data["credential"]:
             unmatched = True
             continue
@@ -525,7 +529,7 @@ class Scheduler:
         if "items" in report:
             try:
                 policy.retire(LOCAL, t["claim"], status)
-            except OSError:
+            except (OSError, ValueError):
                 self.reason = "storage"
                 self.halt.set()
         if reason and not report.get("batch_only"):
@@ -643,10 +647,14 @@ class Scheduler:
                 break
             jobs.wait(self.pending, timeout=.4, return_when=jobs.FIRST_COMPLETED)
 
+    def client(self, name):
+        service = Database(name, entry=self.grants[name])
+        self.attach(service)
+        return service
+
     def select(self, name):
         if self.service.name != name:
-            self.service = Database(name)
-            self.attach(self.service)
+            self.service = self.client(name)
             self.update()
         return self.service.snapshot()
 
@@ -658,13 +666,29 @@ class Scheduler:
         single = self.args.current_only or self.args.replace_block is not None
         flush_pending(self.attach, only=first if single else None)
         order = [first]
-        assigned = entries()
-        if not single and len(assigned) > 1 and not self.blocked():
-            spaces = self.service.recover(lambda timeout: listing(min(8, timeout)))
-            names = [s["name"] for s in spaces if s["name"] in assigned and not s.get("issue")]
-            if first in names:
-                i = names.index(first)
-                order = names[i:] + names[:i]
+        original = entries()
+        # Starting directly in a new workspace also works in current-only mode,
+        # where we must never discover or schedule other workspaces.
+        self.grants = {**original, first: self.service.entry}
+
+        def refresh():
+            # Only between workspaces, with no active leases. The progress cache
+            # can be up to 10s behind the authenticated grant list.
+            extra = additional(original, optional=True)
+            self.grants.update(extra)
+            return [name for name in extra if name not in order]
+
+        if not single and not self.blocked():
+            extra = refresh()
+            if len(self.grants) > 1 and not self.blocked():
+                spaces = self.service.recover(lambda timeout: listing(min(8, timeout)))
+                names = [s["name"] for s in spaces if s["name"] in self.grants and not s.get("issue")]
+                names.extend(name for name in extra if name not in names)
+                if first in names:
+                    i = names.index(first)
+                    order = names[i:] + names[:i]
+                else:
+                    order.extend(names)
         if self.args.errors_first:
             # Freeze one set of claim IDs per workspace before starting any work.
             # Drain all in-scope errors before spending the shared budget on normal
@@ -675,8 +699,7 @@ class Scheduler:
             for name in order:
                 if self.blocked():
                     return
-                service = Database(name)
-                self.attach(service)
+                service = self.client(name)
                 claims = self.error_claims(service.snapshot())
                 if claims:
                     errors[name] = claims
@@ -700,12 +723,13 @@ class Scheduler:
         while not self.blocked():
             running = False
             previous = self.issued
+            if not single:
+                order.extend(refresh())
             for name in order:
                 if self.blocked():
                     return
                 # Polling an idle workspace must not change the UI selection.
-                service = Database(name)
-                self.attach(service)
+                service = self.client(name)
                 state = service.snapshot()
                 available, active = self.available(state)
                 running |= active
@@ -790,8 +814,6 @@ def main():
         return 0
     if "AI4S_SCHEDULER_FD" not in os.environ:
         require(a.deadline is None or a.deadline > time.time(), "截止时间已到，请设置未来的领取截止时间。")
-    service = Database(a.workspace, a.device)
-    a.device = service.device
     require(a.owner_pid is None or a.owner_pid > 1, "应用进程号无效")
     require(CONFIG["model"] == "gpt-6.3-astra" and CONFIG["effort"] == "low", "请核实模型配置")
     exe = codex_executable()
@@ -799,6 +821,10 @@ def main():
     foreground = "AI4S_SCHEDULER_FD" not in os.environ
     with scheduler_lock() as lock:
         require(acquire(lock), "本目录已有调度器，未重复领取")
+        if foreground:
+            ensure_tunnel()
+        service = Database(a.workspace, a.device)
+        a.device = service.device
         if foreground:
             check_login(exe)
             (LOCAL / ("STOP-" + a.device)).unlink(missing_ok=True)

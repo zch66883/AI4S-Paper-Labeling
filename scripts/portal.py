@@ -8,7 +8,7 @@ import sys
 
 from common import BUNDLED, LOCAL, dump, require, save, workspace
 from tunnel import device_key, open_tunnel, profile, validate_profile
-from dbclient import Database, SETTINGS, entries, listing, parse_entry, query
+from dbclient import Database, SETTINGS, additional, entries, listing, parse_entry
 
 
 def import_device(source):
@@ -38,8 +38,6 @@ def import_device(source):
         try:
             if info:
                 opened = open_tunnel(info)
-                require(query("/health", timeout=5, connection=info).get("ok") is True,
-                        "隧道已建立，请检查标注服务。")
                 new = {"connection": info, "workspaces": incoming}
             else:
                 require(not profile(), "请使用管理员为本机签发的完整接入文件。")
@@ -64,11 +62,12 @@ def status(selected=None):
     info = profile()
     if info:
         open_tunnel(info)
+    assigned.update(additional(assigned, optional=True))
     spaces = [s for s in listing() if s["name"] in assigned and not s.get("issue")]
     require(spaces, "服务器没有开放此设备对应的工作区。")
     target = next((s for s in spaces if s["name"] == selected), spaces[0])
     # The UI reports Connected only after authenticating. Checking never reserves a block.
-    client = Database(target["name"])
+    client = Database(target["name"], entry=assigned[target["name"]])
     client.snapshot(timeout=6)
     target["device"] = client.device
     return spaces

@@ -29,7 +29,15 @@ scenario = r'''
         for phase in Phase.allCases {
             precondition(NSImage(systemSymbolName:phase.symbol, accessibilityDescription:nil) != nil)
         }
+        let archive = model.archive
+        try FileManager.default.createDirectory(at:archive,withIntermediateDirectories:true)
+        for n in 1...6 { try Data().write(to: archive.appendingPathComponent("\(n).json")) }
         model.openSetup()
+        precondition(model.archivedCount == 6 && model.recoveryNote.isEmpty)
+        try FileManager.default.removeItem(at:archive)
+        model.openSetup()
+        precondition(model.archivedCount == 0)
+        print("PASS  连接设置显示保留结果份数，独立于自动补交状态")
         model.setupMessage = "复制成功"
         model.copiedKey = true
         precondition(model.setupFeedback.tone == .green && model.setupFeedback.title.contains("复制"))

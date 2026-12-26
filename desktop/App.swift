@@ -245,6 +245,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var fetching = false
     @Published var connectionError = ""
     @Published var recoveryNote = ""
+    @Published var archivedCount = 0
     @Published var showSetup = false
     @Published var configuring = false
     @Published var setupMessage = ""
@@ -294,6 +295,16 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     var cutoff: Int { Int(floor(deadline.timeIntervalSince1970 / 60)) * 60 }
     var needsSetup: Bool { !active && !busy && !connected }
     var local: URL { folder.appendingPathComponent(".local") }
+    var archive: URL { local.appendingPathComponent("unsubmitted") }
+    func refreshArchive() {
+        let values = try? archive.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard values?.isDirectory == true, values?.isSymbolicLink != true,
+              let files = try? FileManager.default.contentsOfDirectory(atPath: archive.path) else {
+            archivedCount = 0
+            return
+        }
+        archivedCount = files.filter { $0.hasSuffix(".json") }.count
+    }
     init(_ url: URL, defaults: UserDefaults = .standard, load: Bool = true) {
         folder = url
         self.defaults = defaults
@@ -469,6 +480,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             // This command only settles previously validated results under the scheduler lock.
             let deliveryError = recover ? callScript(in:root, args:["scripts/worker.py", "recover"]).1 : nil
             DispatchQueue.main.async {
+                self.refreshArchive()
                 self.recoveryNote = deliveryError == nil ? "" : "待提交结果尚未确认，已保留。请检查网络、设备授权和日志。"
                 self.lastQuery = Date()
                 self.fetching = false
@@ -606,6 +618,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     }
 
     func openSetup() {
+        refreshArchive()
         setupMessage = ""
         copiedKey = false
         setupFailed = false
@@ -1013,6 +1026,16 @@ private struct ConnectionSheet: View {
                 }
                 StatusStrip(feedback: model.setupFeedback, expandable: true)
             }.panelCard()
+            if model.archivedCount > 0 {
+                HStack(spacing: 10) {
+                    Image(systemName: "archivebox").foregroundStyle(Brand.accent)
+                    Text("有 \(model.archivedCount) 份未提交结果已保留，不会自动重传。")
+                        .font(.system(size: 12)).foregroundStyle(Brand.muted)
+                    Spacer()
+                    Button("查看归档") { NSWorkspace.shared.open(model.archive) }
+                        .buttonStyle(.link).foregroundStyle(Brand.accent)
+                }
+            }
             HStack(spacing: 10) {
                 Button("查看本机日志") { NSWorkspace.shared.open(model.local) }.buttonStyle(.link).foregroundStyle(Brand.accent)
                 Spacer()
@@ -1458,6 +1481,7 @@ private struct Panel: View {
                 model.lastRunWorkspace = model.selected
                 model.message = "服务器未确认提交，请核对进度和日志。完成 12,554 块，未完成 17 块，回队 66 次"
             }
+            if dest.contains("archived") { model.archivedCount = 6 }
             if dest.contains("recovery") {
                 model.recoveryNote = "待提交结果尚未确认，已保留。请检查网络、设备授权和日志。"
             }

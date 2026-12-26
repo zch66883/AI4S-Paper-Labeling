@@ -22,7 +22,7 @@ def check_handoff(text, version):
         require(re.search(rf"^- {field}\s+\S", latest, re.MULTILINE),
                 f"AGENTS.md 最新发布记录缺少「{field}」说明")
     body = text.partition("\n## 发布记录\n")[0]
-    for filename in ("subbatches", "database", "queue_rules", "recovery", "workset", "enrollment",
+    for filename in ("subbatches", "database", "queue_rules", "recovery", "workset", "automatic_access", "enrollment",
                      "board", "cache_lifecycle", "sync_concurrency", "desktop", "offline", "update","continuity","real_timing","deadline","bundle"):
         require(f"tests/{filename}.py" in body and (ROOT/f"tests/{filename}.py").is_file(),
                 "发布测试缺少 "+filename)

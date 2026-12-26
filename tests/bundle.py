@@ -22,6 +22,7 @@ import zipfile
 
 from database import ROOT, check, cluster, local_api, scalar
 from enrollment import free_port, sshd
+from automatic_access import create
 from recovery import wait_until
 import devices
 
@@ -74,7 +75,8 @@ import portal
 original=subprocess.run
 def test_ports(args,*a,**kw):
     args=[('127.0.0.1:{client_port}:127.0.0.1:{port}' if v=='127.0.0.1:18080:127.0.0.1:18080'
-           else v.replace('.api:127.0.0.1:18080','.api:127.0.0.1:{port}') if isinstance(v,str) else v)
+           else v.replace('.api:127.0.0.1:18080','.api:127.0.0.1:{port}').replace(
+               '-iTCP@127.0.0.1:18080','-iTCP@127.0.0.1:{client_port}') if isinstance(v,str) else v)
            for v in args]
     return original(args,*a,**kw)
 subprocess.run=test_ports
@@ -177,6 +179,28 @@ portal.main()"""
                     assert b"sample_title" not in path.read_bytes()
                     assert b"synthetic input" not in path.read_bytes()
             assert not any((home/d).exists() for d in (".git","data","monitor","results"))
+            # A new workspace appears on the signed app over the original SSH
+            # tunnel. Neither the device file nor the keys get rewritten.
+            limited = home/"limited.device.json"
+            key = home/"limited"
+            sp.run(["/usr/bin/ssh-keygen","-q","-t","ed25519","-N","","-f",key],check=True)
+            admin("issue","limited","--workspace",names[0],"--out",str(limited),
+                  key=devices.pubfile(key.with_suffix(".pub")))
+            create(db,"new-zone",True)
+            sys.modules["api"].cache.clear()
+            grants = devices.inventory(sql)
+            assert grants["limited"] == [names[0]] and "new-zone" in grants["qa-mac"]
+            rows = json.loads(portal("status","new-zone"))
+            assert next(r for r in rows if r["name"]=="new-zone")["device"] == "qa-mac"
+            assert scalar(db,"SELECT count(*) FROM requests WHERE ws='new-zone'") == 0
+            run(worker,"start","--workspace","new-zone","--workers","1","--current-only")
+            pid=json.loads((local/"scheduler.json").read_bytes())["pid"]
+            wait_until(done,35)
+            assert json.loads((local/"run-state.json").read_bytes())["reason"] == "empty"
+            assert scalar(db,"SELECT count(*) FROM results WHERE ws='new-zone'") == 1
+            assert [p.read_bytes() for p in files]==preserved
+            assert "已移除" in admin("revoke","limited")
+            print("PASS  签名包原 SSH 连接直接发现并完成新增区，接入配置和密钥不变，限定签发保持原区")
             assert "已移除" in admin("revoke","qa-mac")
             assert "qa-mac" not in admin("list")
             # Use the executable entry point here to check the user-facing denial.

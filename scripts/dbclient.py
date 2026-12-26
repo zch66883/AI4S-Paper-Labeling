@@ -3,7 +3,6 @@ import base64
 import http.client
 import json
 import re
-import socket
 import subprocess
 import time
 from urllib.parse import quote
@@ -11,22 +10,10 @@ import uuid
 
 from common import CONFIG, dump, identity, manifest, require, sha, workspace
 
-from tunnel import PORT, SETTINGS, TunnelRejected, open_tunnel, profile, sockets
+from tunnel import PORT, SETTINGS, PrivateAPI, TunnelRejected, open_tunnel, profile, sockets
 RECOVERY_SECONDS = 300
 RETRY_SECONDS = 3
 RETRY_MAX = 30
-
-
-class PrivateAPI(http.client.HTTPConnection):
-    """Bearer tokens on managed devices never traverse a shared local TCP port."""
-    def __init__(self, path, timeout):
-        super().__init__("localhost", timeout=timeout)
-        self.path = path
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(str(self.path))
 
 
 class NetworkError(RuntimeError):
@@ -62,9 +49,43 @@ def entries():
     return values
 
 
+def device_entry(assigned):
+    """Choose the same original credential after a restart, including for outbox replay."""
+    if not assigned:
+        return None
+    entry = parse_entry(assigned[min(assigned)])
+    if any(parse_entry(item)["device"] != entry["device"] for item in assigned.values()):
+        return None  # A legacy CLI file can combine unrelated devices.
+    return entry
+
+
+def additional(assigned, timeout=6, *, optional=False):
+    """Return only server-confirmed additions. Never update the on-disk device file."""
+    entry = device_entry(assigned)
+    if entry is None:
+        return {}
+    try:
+        data = query("/v1/access", token=entry["token"], timeout=timeout)
+    except NetworkError:
+        # A discovery outage must not block a still-working original queue.
+        # Every read or write to that queue still requires its own authorization.
+        if optional:
+            return {}
+        raise
+    if data is None:  # Older servers support only the original grants.
+        return {}
+    require(isinstance(data, dict) and data.get("device") == entry["device"]
+            and isinstance(data.get("workspaces"), list), "服务端设备授权信息不一致。")
+    names = [workspace(w) for w in data["workspaces"]]
+    return {name: entry for name in names if name not in assigned}
+
+
 def settings(name):
-    details = entries().get(workspace(name))
-    require(details is not None, "请导入此工作区的设备凭证。")
+    assigned = entries()
+    details = assigned.get(workspace(name))
+    if details is None:
+        details = additional(assigned).get(name)
+    require(details is not None, "此工作区未开放或设备未获授权。")
     return parse_entry(details)
 
 
@@ -84,6 +105,8 @@ def query(path, data=None, token=None, binary=False, timeout=15, connection=None
         raw = resp.read()
         if resp.status >= 500 or resp.status in (408, 429):
             raise NetworkError("标注服务暂不可用")
+        if resp.status == 404 and path == "/v1/access":
+            return None
         if resp.status == 409:
             # Losing one claim must not abort other devices or other active slots.
             reason = json.loads(raw).get("detail")
@@ -96,7 +119,7 @@ def query(path, data=None, token=None, binary=False, timeout=15, connection=None
             if reason in ("stale", "stale or conflicting submission") and path.endswith("/finish"):
                 return {"status": "stale"}
         if resp.status in (401, 403):
-            raise AccessDenied("设备凭证未获授权，请重新导入。")
+            raise AccessDenied("设备凭证未获授权，请联系管理员核对。")
         require(resp.status == 200, "标注服务拒绝请求，请检查设备授权和工作区版本（HTTP %s）" % resp.status)
         if binary:
             require(sha(raw) == resp.getheader("X-Content-SHA256"), "论文块摘要校验失败")
@@ -139,6 +162,7 @@ class Database:
         self.name = workspace(name)
         entry = settings(name) if entry is None else parse_entry(entry)
         require(device is None or device == entry["device"], "本机代号与数据库授权不一致")
+        self.entry = entry
         self.device = entry["device"]
         self.token = entry["token"]
         self.path = "/v1/" + quote(name, safe="") + "/"

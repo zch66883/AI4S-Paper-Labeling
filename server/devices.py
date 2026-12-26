@@ -64,7 +64,9 @@ def registry(folder, key_directory=None):
 def inventory(sql):
     return sql("""SELECT coalesce(jsonb_object_agg(device, names), '{}'::jsonb)
                   FROM (SELECT device,jsonb_agg(ws ORDER BY ws) AS names
-                        FROM credentials GROUP BY device) AS devices""")
+                        FROM (SELECT device,ws FROM credentials
+                              UNION SELECT device,ws FROM automatic_access) AS grants
+                        GROUP BY device) AS devices""")
 
 
 def enabled(sql):
@@ -77,7 +79,7 @@ def remove(sql, device):
                + " RETURNING ws) SELECT count(*) FROM revoked")
 
 
-def issue(sql, config, keys, write, device, key, names, output):
+def issue(sql, config, keys, write, device, key, names, output, *, follow_new=True):
     require(re.fullmatch(DEVICE, device) and device not in keys and device not in inventory(sql),
             "设备代号已占用或格式无效，请先核对设备清单。")
     require(key not in keys.values(), "该公钥已登记，请核对原设备。")
@@ -96,8 +98,8 @@ def issue(sql, config, keys, write, device, key, names, output):
             result = sql(f"""WITH wanted(ws,fp) AS (VALUES {values}),
                 allowed AS (SELECT ws,fp FROM wanted JOIN workspaces ON name=ws
                             WHERE enabled AND (NOT synthetic OR revision='test')),
-                issued AS (INSERT INTO credentials(fingerprint,ws,device)
-                           SELECT fp,ws,{literal(device)} FROM allowed
+                issued AS (INSERT INTO credentials(fingerprint,ws,device,follow_new)
+                           SELECT fp,ws,{literal(device)},{'true' if follow_new else 'false'} FROM allowed
                            WHERE (SELECT count(*) FROM allowed)={len(grants)}
                            RETURNING ws) SELECT count(*) FROM issued""")
             require(result == len(grants), "工作区不存在或未开放，未发放权限。")
@@ -120,7 +122,7 @@ def main():
     grant.add_argument("device")
     grant.add_argument("--pub", type=Path, help="本机公钥文件，默认粘贴公钥")
     grant.add_argument("--out", type=Path, help="默认生成 设备代号.device.json")
-    grant.add_argument("--workspace", action="append", help="默认包含所有开放的正式工作区")
+    grant.add_argument("--workspace", action="append", help="仅授权指定工作区。省略时包含所有开放的正式工作区和后续新增区")
     commands.add_parser("list")
     commands.add_parser("revoke").add_argument("device")
     args = p.parse_args()
@@ -131,6 +133,7 @@ def main():
         if args.action == "issue":
             require(re.fullmatch(DEVICE, args.device), "请使用字母、数字、下划线或短横线作为设备代号。")
             args.out = args.out or Path(args.device + ".device.json")
+            follow_new = not args.workspace
             args.workspace = args.workspace or enabled(compose)
             require(args.workspace, "当前没有开放的工作区。")
             key = pubfile(args.pub) if args.pub else public(" ".join(input("粘贴此 Mac 的公钥并回车  ").split()[:2]))
@@ -138,7 +141,7 @@ def main():
             require(set(config) == {"host", "user", "port", "host_key"}, "请核对 server.json。")
             require(args.out.name.endswith(".device.json") and folder.resolve() not in args.out.resolve().parents,
                     "请将 .device.json 私密文件写到接入公钥目录之外。")
-            issue(compose, config, keys, write, args.device, key, args.workspace, args.out)
+            issue(compose, config, keys, write, args.device, key, args.workspace, args.out, follow_new=follow_new)
             print("已签发", args.out.name)
         elif args.action == "list":
             grants = inventory(compose)
@@ -150,7 +153,7 @@ def main():
             count = remove(compose, args.device)
             del keys[args.device]
             write()
-            print("已移除公钥，撤销", count, "个工作区授权。已建立的隧道需单独断开。")
+            print("已移除公钥，撤销", count, "个直接凭证及其自动授权。已建立的隧道需单独断开。")
 
 
 if __name__ == "__main__":

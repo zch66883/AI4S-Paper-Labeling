@@ -1,3 +1,4 @@
+-- Empty databases only. Apply automatic_access.sql in one transaction after this file.
 REVOKE ALL ON DATABASE ai4s FROM PUBLIC;
 GRANT CONNECT ON DATABASE ai4s TO ai4s_worker, ai4s_viewer;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;

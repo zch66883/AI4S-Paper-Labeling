@@ -11,8 +11,9 @@ from pathlib import Path
 
 from common import CONFIG, ROOT, YEAR, dump, require, save
 from run import INFO, LOCAL, LOCK, acquire, check_login, codex_executable, flush_pending
-from resilience import check_storage
+from resilience import archived_results, check_storage
 from dbclient import Database
+from tunnel import ensure_tunnel
 
 
 BEIJING = timezone(timedelta(hours=8), "北京时间")
@@ -45,6 +46,7 @@ def start(device, workers, batches=None, workspace=YEAR, owner=None, current_onl
     with LOCK.open("a+b") as lock:
         require(acquire(lock), "本目录已有调度器，未重复启动")
         check_storage(LOCAL)
+        ensure_tunnel()
         service = Database(workspace, device)
         device = service.device
         check_login(codex_executable())
@@ -80,6 +82,8 @@ def recover():
         return
     with LOCK.open("a+b") as lock:
         if acquire(lock):
+            if any((LOCAL / "outbox").glob("*.json")):
+                ensure_tunnel()
             flush_pending()
 
 
@@ -123,7 +127,9 @@ def status(stop=False):
 
 def main():
     p = argparse.ArgumentParser(description="本机后台调度。仅 start 会领取并标注，recover 只核对上次待提交结果，默认只看状态")
-    p.add_argument("action", nargs="?", default="status", choices=("start", "status", "stop", "recover"))
+    p.add_argument("action", nargs="?", default="status", choices=("start", "status", "stop", "recover", "archived"))
+    p.add_argument("--claim", help="归档的原领取号，仅用于 archived 离线导出")
+    p.add_argument("--output", type=Path, help="保存归档标注结果的全新 JSONL 路径")
     p.add_argument("--device", help="默认使用工作区授权的设备代号")
     p.add_argument("--workers", type=int, default=CONFIG["default_workers"])
     p.add_argument("--workspace", default=YEAR, help="起始工作区，自动接续后续工作区")
@@ -136,6 +142,10 @@ def main():
                         help="本机本次最多领取的总块数，省略时持续领取")
     limits.add_argument("--batches", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
+    if args.action == "archived":
+        return archived_results(LOCAL, args.claim, args.output)
+    if args.claim is not None or args.output is not None:
+        p.error("--claim 与 --output 只用于 archived")
     if args.action == "start":
         start(args.device, args.workers, args.batches, args.workspace, args.owner_pid,
               args.current_only, args.deadline, args.errors_first)

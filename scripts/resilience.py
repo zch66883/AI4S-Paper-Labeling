@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from common import dump, require, sha, workspace
-from validate import encode
+from validate import encode, validate
 
 
 MIN_FREE = 32 * 1024 * 1024
@@ -115,9 +115,13 @@ def _outbox(local):
     return folder
 
 
-def _path(local, claim):
+def _filename(claim):
     require(re.fullmatch("[a-f0-9]{32}", claim), "无效领取号")
-    return _outbox(local) / (claim + ".json")
+    return claim + ".json"
+
+
+def _path(local, claim):
+    return _outbox(local) / _filename(claim)
 
 
 def stage(local, service, report):
@@ -136,16 +140,28 @@ def stage(local, service, report):
             os.replace(file.name, path)
         finally:
             Path(file.name).unlink(missing_ok=True)
-    # Persist the new directory entry as well as the file contents.
-    fd = os.open(path.parent, os.O_RDONLY)
+    _sync_directory(path.parent)
+
+
+def _sync_directory(folder):
+    fd = os.open(folder, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
 
 
-def deliveries(local):
-    folder = _outbox(local)
+def _archive(local):
+    folder = local / "unsubmitted"
+    require(not folder.is_symlink(), "未提交结果目录异常，已保留原文件。")
+    if folder.exists():
+        require(folder.is_dir() and folder.stat().st_uid == os.getuid()
+                and not folder.stat().st_mode & 0o077, "未提交结果目录权限异常，已保留原文件。")
+    return folder
+
+
+def deliveries(local, *, archived=False):
+    folder = _archive(local) if archived else _outbox(local)
     for path in sorted(folder.glob("*.json")):
         try:
             require(not path.is_symlink() and path.is_file() and path.stat().st_size <= 8*1024*1024
@@ -154,7 +170,7 @@ def deliveries(local):
             data = entry["data"]
             report = data["report"]
             ticket = report["ticket"]
-            require(sha(dump(data)) == entry["digest"] and path == _path(local, ticket["claim"])
+            require(sha(dump(data)) == entry["digest"] and path.name == _filename(ticket["claim"])
                     and ticket["device"] == data["device"] and isinstance(report["items"], list)
                     and re.fullmatch("[0-9]{3,10}", ticket["batch"]) and "error" not in report,
                     "待提交文件不完整")
@@ -168,9 +184,50 @@ def retire(local, claim, status):
     path = _path(local, claim)
     if path.is_symlink() or not path.is_file():
         return
+    if status == "stale":
+        # Keep the original envelope, including its digest and workspace identity.
+        # link() never replaces a different result. A crash between link and
+        # unlink leaves two names for the same file, safe to finish on restart.
+        folder = _archive(local)
+        folder.mkdir(mode=0o700, exist_ok=True)
+        _sync_directory(local)
+        target = folder / path.name
+        try:
+            os.link(path, target, follow_symlinks=False)
+        except FileExistsError:
+            require(not target.is_symlink() and target.samefile(path),
+                    "未提交结果已存在，原文件保留在待提交目录。")
+        _sync_directory(folder)
     if status in ("done", "stale"):
-        # Expired data cannot be submitted and would only retain paper identifiers.
         path.unlink()
+        _sync_directory(path.parent)
+
+
+def archived_results(local, claim=None, output=None):
+    """Offline review only. Never send an expired ticket back to the server."""
+    require((claim is None) == (output is None), "导出须同时提供 --claim 和 --output。")
+    if claim is not None:
+        _filename(claim)
+    for data in deliveries(local, archived=True):
+        report = data["report"]
+        ticket = report["ticket"]
+        if claim and ticket["claim"] != claim:
+            continue
+        items = report["items"]
+        require(items and all(isinstance(item, dict) and "id" in item for item in items),
+                "归档记录不完整，未导出。")
+        body = encode(items)
+        validate(body, [item["id"] for item in items])
+        if output:
+            fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(body)
+                stream.flush()
+                os.fsync(stream.fileno())
+            print(f"已导出 {len(items)} 条标注，仅供人工核对。原文件保留，未提交。")
+            return
+        print(data["workspace"], ticket["batch"], len(items), ticket["claim"])
+    require(not claim, "未找到该领取号的归档。")
 
 
 def replay(data, service, snapshot):

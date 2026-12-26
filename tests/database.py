@@ -36,7 +36,7 @@ def binaries():
 
 
 @contextmanager
-def cluster():
+def cluster(*, automatic_access=True):
     with TemporaryDirectory(prefix="ai4s-pg-", dir="/tmp") as td:
         base = Path(td)
         bin_dir = binaries()
@@ -54,6 +54,8 @@ def cluster():
                 db.execute("CREATE ROLE ai4s_viewer LOGIN")
             with psycopg.connect(host=td, user="postgres", dbname="ai4s") as db:
                 db.execute((ROOT / "server/schema.sql").read_text())
+                if automatic_access:
+                    db.execute((ROOT / "server/automatic_access.sql").read_text())
                 db.commit()
                 yield td, db
         finally:
