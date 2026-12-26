@@ -2,7 +2,7 @@
   "version": 1,
   "year": "2026",
   "identity": "39f078afdc7104a96c700aceb041b3225bf0acde602b745d597cadb92f186fef",
-  "updated": 1798264585,
+  "updated": 1798264598,
   "tasks": {
     "001": {
       "count": 500,
@@ -2799,7 +2799,11 @@
     },
     "282": {
       "count": 500,
-      "status": "pending"
+      "status": "running",
+      "device": "node-00829967",
+      "started": 1798264598,
+      "until": 1798265198,
+      "claim": "7b20f521305c4f0587ca72eaaeb00dc5"
     },
     "283": {
       "count": 500,
@@ -3168,12 +3172,12 @@
   "missing_usage": 7,
   "totals": {
     "pending": {
-      "batches": 91,
-      "papers": 45304
+      "batches": 90,
+      "papers": 44804
     },
     "running": {
-      "batches": 5,
-      "papers": 2500
+      "batches": 6,
+      "papers": 3000
     },
     "done": {
       "batches": 269,
