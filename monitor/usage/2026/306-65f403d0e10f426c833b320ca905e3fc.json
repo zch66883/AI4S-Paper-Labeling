@@ -1,0 +1,21 @@
+{
+  "batch": "306",
+  "model": "gpt-6.3-astra",
+  "effort": "low",
+  "seconds": 401.6,
+  "calls": 1,
+  "usage": {
+    "input_tokens": 176256,
+    "cached_input_tokens": 11392,
+    "output_tokens": 27465,
+    "reasoning_output_tokens": 10
+  },
+  "count": 500,
+  "device": "node-00829967",
+  "claim": "65f403d0e10f426c833b320ca905e3fc",
+  "started": 1798266294,
+  "ended": 1798266706,
+  "status": "done",
+  "sha256": "220b0b8a4a5c745d2efc82a90855d60cc02f6310466217986f2f67c6fe353473",
+  "oid": "adbcd97feb883f563308c54180c2d2e3d2ff4cd5"
+}
