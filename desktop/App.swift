@@ -45,6 +45,27 @@ private func projectRoot() -> URL? {
 }
 
 
+// Only the presentation of a deadline uses Beijing time. The scheduler and
+// previously saved preferences share the same absolute instant.
+private enum ClaimTime {
+    static let zone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+    static let locale = Locale(identifier: "zh_CN")
+    static let calendar: Calendar = {
+        var value = Calendar(identifier: .gregorian)
+        value.locale = locale
+        value.timeZone = zone
+        return value
+    }()
+    static let formatter: DateFormatter = {
+        let value = DateFormatter()
+        value.locale = Locale(identifier: "en_US_POSIX")
+        value.calendar = calendar
+        value.timeZone = zone
+        value.dateFormat = "yyyy/MM/dd HH:mm"
+        return value
+    }()
+}
+
 private enum ClaimMode: String, CaseIterable {
     case continuous, current, fixed, timed
 
@@ -543,7 +564,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         if mode == .fixed, let n = number(batches) {
             hint = "本轮最多领取 \(n) 块，每次领取都计入上限。"
         } else if mode == .timed {
-            hint = "按本机时间停领，已领取的块会继续处理并提交。"
+            hint = "按北京时间停领，已领的块继续处理并提交。"
         } else {
             hint = "普通块优先，首次失败的块排到队尾。"
         }
@@ -985,13 +1006,6 @@ private struct ConnectionSheet: View {
 
 private struct Panel: View {
     @ObservedObject var model: Controller
-    private static let deadlineText: DateFormatter = {
-        let value = DateFormatter()
-        value.locale = Locale(identifier:"en_US_POSIX")
-        value.timeZone = .autoupdatingCurrent
-        value.dateFormat = "yyyy/MM/dd HH:mm"
-        return value
-    }()
     private static let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
         .flatMap { NSImage(contentsOf: $0) }
 
@@ -1128,15 +1142,17 @@ private struct Panel: View {
                 Text("块")
             } else if model.mode == .timed {
                 let pastDue = !model.active && !model.timedEnd && TimeInterval(model.cutoff) <= Date().timeIntervalSince1970
-                Text("截止").foregroundStyle(pastDue ? Signal.red.ink : Brand.muted)
+                Text("截止（北京时间）").fixedSize().foregroundStyle(pastDue ? Signal.red.ink : Brand.muted)
                 if model.frozen {
-                    Text(Self.deadlineText.string(from: model.deadline)).monospacedDigit()
+                    Text(ClaimTime.formatter.string(from: model.deadline)).monospacedDigit()
                 } else {
-                    DatePicker("领取截止时间", selection: $model.deadline, displayedComponents: [.date, .hourAndMinute])
+                    DatePicker("领取截止时间（北京时间）", selection: $model.deadline, displayedComponents: [.date, .hourAndMinute])
                         .datePickerStyle(.compact).labelsHidden().fixedSize()
-                        .environment(\.locale, Locale(identifier: "zh_CN"))
-                        .accessibilityLabel("领取截止时间")
-                        .help("按这台 Mac 的本地日期和时间停止领取，已领取的块正常完成。")
+                        .environment(\.locale, ClaimTime.locale)
+                        .environment(\.calendar, ClaimTime.calendar)
+                        .environment(\.timeZone, ClaimTime.zone)
+                        .accessibilityLabel("领取截止时间（北京时间）")
+                        .help("按北京时间（UTC+8）停止领取，已领的块继续处理并提交。")
                         .padding(2).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(pastDue ? Signal.red.mark : Color.clear))
                 }
             }
@@ -1343,8 +1359,8 @@ private struct Panel: View {
             if model.mode == .fixed { model.batches = "8" }
             if dest.contains("timed") {
                 model.mode = .timed
-                let tomorrow = Calendar.current.date(byAdding:.day,value:1,to:Date())!
-                model.deadline = Calendar.current.date(bySettingHour:8,minute:0,second:0,of:tomorrow)!
+                let tomorrow = ClaimTime.calendar.date(byAdding:.day,value:1,to:Date())!
+                model.deadline = ClaimTime.calendar.date(bySettingHour:8,minute:0,second:0,of:tomorrow)!
                 if dest.contains("expired") { model.deadline = Date().addingTimeInterval(-3600) }
             }
             precondition(model.arguments(start:false) == ["stop"])
@@ -1425,7 +1441,7 @@ private struct Panel: View {
             if dest.contains("badcount") { model.batches = "0" }
             if dest.contains("invalid") { model.workers = "0" }
             if dest.contains("update") {
-                model.pendingUpdate = UpdatePlan(current:"2.1.1",latest:"2.1.2",ticket:"demo",notes:"",app:true)
+                model.pendingUpdate = UpdatePlan(current:"2.1.2",latest:"2.1.3",ticket:"demo",notes:"",app:true)
             }
             window.appearance = NSAppearance(named: dest.contains("dark") ? .darkAqua : .aqua)
             if setupOnly { window.setContentSize(host.fittingSize) }

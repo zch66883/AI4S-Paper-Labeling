@@ -6,13 +6,16 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from common import CONFIG, ROOT, YEAR, dump, require, save
 from run import INFO, LOCAL, LOCK, acquire, check_login, codex_executable, flush_pending
 from resilience import check_storage
 from dbclient import Database
+
+
+BEIJING = timezone(timedelta(hours=8), "北京时间")
 
 
 def metadata():
@@ -61,7 +64,7 @@ def start(device, workers, batches=None, workspace=YEAR, owner=None, current_onl
         how = "仅当前工作区" if current_only else (
             "持续跨区领取" if batches is None else f"跨区合计最多领取 {batches} 块")
         if deadline is not None:
-            how = "跨工作区领取至 " + datetime.fromtimestamp(deadline).strftime("%Y-%m-%d %H:%M:%S")
+            how = "跨工作区领取至北京时间 " + datetime.fromtimestamp(deadline, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
         print(f"已启动独立调度进程 {child.pid}，工作区 {workspace}，设备 {device}，并发 {workers}，{how}。")
         print(f"日志 {log}")
 

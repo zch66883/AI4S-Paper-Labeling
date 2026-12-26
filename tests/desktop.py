@@ -76,15 +76,29 @@ scenario = r'''
         model.deadline = Date().addingTimeInterval(-90)
         precondition(!model.canStart && model.validation!.contains("截止时间") && model.arguments(start:true)==nil)
         precondition(model.taskFeedback.tone == .red && model.taskFeedback.detail == model.validation)
+        // Beijing dates must map to the same absolute instant either side of
+        // daylight saving elsewhere. Include a day/year rollover and hidden seconds.
+        let iso = ISO8601DateFormatter()
+        for (utc, wall) in [("2035-07-01T14:00:00Z","2035/07/01 22:00"),
+                            ("2035-12-31T16:00:00Z","2036/01/01 00:00"),
+                            ("2036-01-01T00:00:00Z","2036/01/01 08:00")] {
+            let instant = iso.date(from:utc)!
+            precondition(ClaimTime.formatter.string(from:instant)==wall)
+            precondition(ClaimTime.formatter.date(from:wall)==instant)
+            precondition(ClaimTime.calendar.timeZone.secondsFromGMT(for:instant)==8*3600)
+            model.deadline = instant.addingTimeInterval(59)
+            precondition(model.cutoff==Int(instant.timeIntervalSince1970))
+        }
         let target = (Int(Date().timeIntervalSince1970)/60+90)*60
         model.deadline = Date(timeIntervalSince1970:Double(target+59))
-        precondition(model.canStart && model.taskFeedback.detail.contains("本机时间") && model.scopeDescription.contains("跨工作区"))
+        precondition(model.canStart && model.taskFeedback.detail.contains("北京时间") && model.scopeDescription.contains("跨工作区"))
         let timed = model.arguments(start:true)!
         precondition(timed.suffix(2)==["--deadline",String(target)] && !timed.contains("--blocks") && !timed.contains("--current-only"))
         model.remember()
         let restored=Controller(root,defaults:preferences,load:false)
         precondition(restored.mode == .timed && restored.cutoff==target)
-        print("PASS  定时方式按本机时刻截止，不携带隐藏秒数，过期禁止启动，恢复日期与时间设置")
+        precondition(restored.deadline==model.deadline)
+        print("PASS  北京时间跨日与跨年、隐藏秒数、过期禁领和旧截止时刻原样恢复")
         model.mode = .current
         model.batches = "0"
         precondition(model.canStart && model.scopeDescription.contains(first))
@@ -95,12 +109,12 @@ scenario = r'''
         model.mode = .continuous
         precondition(model.taskFeedback.detail.contains("队尾") && !model.arguments(start:true)!.contains("--blocks") && !model.arguments(start:true)!.contains("--current-only"))
         print("PASS  未连接禁止领取、导入凭证、已连接、跨区重新核验、块数校验")
-        let update = UpdatePlan(current:"2.1.0",latest:"2.1.1",ticket:"test",notes:"更新内容",app:true)
+        let update = UpdatePlan(current:"2.1.1",latest:"2.1.2",ticket:"test",notes:"更新内容",app:true)
         model.presentUpdate(update)
         precondition(model.updateDialog?.plan?.ticket=="test" && model.updateDialog!.text.contains("更新内容"))
         model.updateDialog = nil
         precondition(!model.installing && model.canStart)
-        model.presentUpdate(UpdatePlan(current:"2.1.0",latest:"2.1.0",ticket:"same",notes:"",app:false))
+        model.presentUpdate(UpdatePlan(current:"2.1.1",latest:"2.1.1",ticket:"same",notes:"",app:false))
         precondition(model.updateDialog?.plan==nil && model.updateDialog!.title.contains("最新"))
         model.updateDialog = nil
         model.automatic=false
@@ -116,7 +130,7 @@ scenario = r'''
         precondition(model.setupFeedback.tone == .gray && model.frozen)
         model.presentUpdate(update,background:true)
         model.tick()
-        precondition(model.pendingUpdate?.latest=="2.1.1" && !model.installing && model.active && model.updateDialog==nil)
+        precondition(model.pendingUpdate?.latest=="2.1.2" && !model.installing && model.active && model.updateDialog==nil)
         model.installUpdate(update)
         precondition(!model.installing && model.updateDialog?.plan==nil)
         model.updateDialog=nil
@@ -256,7 +270,7 @@ def test(folder):
             c=Client(folder,port,first[0])
             profile = {"workspaces": {w[0]: {"device":f"test-{i}", "token":w[2][i]} for i,w in enumerate([first,second])}}
             (folder/"fixture.json").write_text(json.dumps(profile))
-            p=sp.run([binary],cwd=folder,env=c.env,capture_output=True,timeout=95)
+            p=sp.run([binary],cwd=folder,env=dict(c.env,TZ="America/Los_Angeles"),capture_output=True,timeout=95)
             print(p.stdout.decode())
             assert p.returncode==0,(p.returncode,p.stderr.decode()[:1500])
             assert scalar(db,"SELECT count(*) FROM results WHERE ws=%s",first[0])==1

@@ -44,7 +44,10 @@ def drain(db, port):
         cli=c.bin/"codex"
         cli.write_text(cli.read_text().replace("time.sleep(30)", "time.sleep(3.5)"))
         end=int(time.time())+3
-        c.call("worker","start","--workspace",c.ws,"--workers","2","--deadline",str(end))
+        c.env["TZ"]="America/Los_Angeles"
+        started=c.call("worker","start","--workspace",c.ws,"--workers","2","--deadline",str(end))
+        beijing=time.strftime("%Y-%m-%d %H:%M:%S",time.gmtime(end+8*3600))
+        assert "北京时间 "+beijing in started,started
         info=json.loads((c.local/"scheduler.json").read_bytes())
         assert info["deadline"]==end and info["batches"] is None and not info["currentOnly"]
         wait_until(lambda:state(c).get("phase")=="draining")
@@ -58,7 +61,7 @@ def drain(db, port):
         assert scalar(db,"SELECT count(*) FROM tasks WHERE state='pending'")==6
         assert scalar(db,"SELECT min((t->>'ended')::bigint) FROM tasks WHERE state='done'")>=end
         no_papers(c)
-    print("PASS  后台双 Agent 到点同时收尾，完成两块不计失败，无补领或切区")
+    print("PASS  跨时区显示北京时间，后台双 Agent 到点同时收尾，完成两块不计失败，无补领或切区")
 
 
 def lost_reply(db, port, proxy):
