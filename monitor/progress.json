@@ -2,7 +2,7 @@
   "version": 1,
   "year": "2026",
   "identity": "39f078afdc7104a96c700aceb041b3225bf0acde602b745d597cadb92f186fef",
-  "updated": 1798254041,
+  "updated": 1798254088,
   "tasks": {
     "001": {
       "count": 500,
@@ -1301,27 +1301,51 @@
     },
     "131": {
       "count": 500,
-      "status": "pending"
+      "status": "running",
+      "device": "node-00829967",
+      "started": 1798254088,
+      "until": 1798254688,
+      "claim": "6149f817d6e245bebbf78eceaf24110e"
     },
     "132": {
       "count": 500,
-      "status": "pending"
+      "status": "running",
+      "device": "node-00829967",
+      "started": 1798254088,
+      "until": 1798254688,
+      "claim": "43b807381d8a43249b6e8fbe4973bec2"
     },
     "133": {
       "count": 500,
-      "status": "pending"
+      "status": "running",
+      "device": "node-00829967",
+      "started": 1798254088,
+      "until": 1798254688,
+      "claim": "69130b133abf485c8364b84743aa7655"
     },
     "134": {
       "count": 500,
-      "status": "pending"
+      "status": "running",
+      "device": "node-00829967",
+      "started": 1798254088,
+      "until": 1798254688,
+      "claim": "1d2d88a1d0244e1d852c74dd825311a9"
     },
     "135": {
       "count": 500,
-      "status": "pending"
+      "status": "running",
+      "device": "node-00829967",
+      "started": 1798254088,
+      "until": 1798254688,
+      "claim": "bbb539e0c400476caafb9ea573a3cd14"
     },
     "136": {
       "count": 500,
-      "status": "pending"
+      "status": "running",
+      "device": "node-00829967",
+      "started": 1798254088,
+      "until": 1798254688,
+      "claim": "ee559c0c56ba4815b5968a6aa550db4e"
     },
     "137": {
       "count": 500,
@@ -2274,12 +2298,12 @@
   "missing_usage": 5,
   "totals": {
     "pending": {
-      "batches": 242,
-      "papers": 120804
+      "batches": 236,
+      "papers": 117804
     },
     "running": {
-      "batches": 0,
-      "papers": 0
+      "batches": 6,
+      "papers": 3000
     },
     "done": {
       "batches": 125,
