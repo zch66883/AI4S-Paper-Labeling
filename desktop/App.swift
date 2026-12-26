@@ -58,24 +58,42 @@ private enum ClaimMode: String, CaseIterable {
     }
 }
 
-private enum Phase: String {
+private enum Phase: String, CaseIterable {
     case ready = "就绪", running = "运行中", waiting = "等待重连", finishing = "收尾中", stopped = "已停止"
     case cooldown = "暂停领取", probe = "试领中", delivering = "核对结果", revisit = "等待交回"
     case done = "已结束", quota = "额度用尽", error = "运行异常", missing = "未连接"
-    var tint: Color {
+
+    var tone: Signal {
         switch self {
-        case .ready, .running, .done, .probe, .delivering: return Brand.accent
-        case .quota, .waiting, .cooldown, .revisit: return Brand.warning
-        case .missing: return Brand.muted
-        case .error: return Brand.danger
-        case .finishing: return Brand.warning
-        case .stopped: return Brand.muted
+        case .ready: return .white
+        case .running, .done: return .green
+        case .waiting, .cooldown, .probe, .finishing, .revisit, .delivering: return .yellow
+        case .quota, .error: return .red
+        case .missing, .stopped: return .gray
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .ready: return "checkmark.circle"
+        case .running: return "play.circle.fill"
+        case .waiting: return "wifi.slash"
+        case .finishing: return "hourglass"
+        case .stopped: return "stop.circle.fill"
+        case .cooldown: return "pause.circle.fill"
+        case .probe: return "arrow.clockwise.circle.fill"
+        case .delivering: return "arrow.up.circle.fill"
+        case .revisit: return "clock.fill"
+        case .done: return "checkmark.circle.fill"
+        case .quota: return "exclamationmark.octagon.fill"
+        case .error: return "exclamationmark.triangle.fill"
+        case .missing: return "link"
         }
     }
 }
 
 private enum Brand {
-    static let size = NSSize(width: 508, height: 590)
+    static let size = NSSize(width: 528, height: 600)
     static func adaptive(_ light: Int, _ dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let value = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
@@ -83,18 +101,69 @@ private enum Brand {
                            blue: CGFloat(value & 255) / 255, alpha: 1)
         })
     }
-    static let accent = adaptive(0x185BCE, 0x83B7FF)
-    static let solid = Color(.sRGB, red: 0.08, green: 0.36, blue: 0.85)
-    static let ink = adaptive(0x18283E, 0xEEF3FA)
-    static let muted = adaptive(0x586B84, 0xA5B5CA)
-    static let canvas = adaptive(0xF3F6FB, 0x141A23)
-    static let surface = adaptive(0xFFFFFF, 0x202937)
-    static let line = adaptive(0xDFE6F0, 0x374354)
-    static let track = adaptive(0xE4ECF8, 0x344560)
-    static let warning = adaptive(0xA95A06, 0xFFBA61)
-    static let success = adaptive(0x087F61, 0x50DBB3)
-    static let danger = adaptive(0xBF343D, 0xFF9196)
+    static let accent = adaptive(0x1456BD, 0x94C3FF)
+    static let solid = Color(.sRGB, red: 0.08, green: 0.36, blue: 0.81)
+    static let ink = adaptive(0x142B47, 0xF1F6FE)
+    static let muted = adaptive(0x48617B, 0xB0C3D8)
+    static let canvas = adaptive(0xE8F3FF, 0x101E30)
+    static let surface = adaptive(0xFFFFFF, 0x1C2C40)
+    static let line = adaptive(0xD6E4F2, 0x344A62)
+    static let outline = adaptive(0xC2D6EB, 0x4A6482)
+    static let selector = adaptive(0xECF4FF, 0x263F5D)
+    static let track = adaptive(0xECF2F9, 0x132237)
+    static let pending = adaptive(0xCDD8E6, 0x526783)
+    static let subdued = adaptive(0x60748A, 0x9AAFC5)
+    static let inactive = adaptive(0xF2F6FA, 0x223449)
+    static let shadow = adaptive(0x264F80, 0x020914)
 }
+
+// Blue is reserved for controls. Status also has a label and symbol in every state.
+private enum Signal: String, CaseIterable {
+    case red, green, yellow, gray, white
+
+    var ink: Color {
+        switch self {
+        case .red: return Brand.adaptive(0xAE2536, 0xFF9FA8)
+        case .green: return Brand.adaptive(0x006949, 0x69E4BC)
+        case .yellow: return Brand.adaptive(0x845000, 0xFFCF69)
+        case .gray: return Brand.adaptive(0x465A70, 0xBDCCDA)
+        case .white: return Brand.ink
+        }
+    }
+    var mark: Color {
+        switch self {
+        case .red: return Brand.adaptive(0xDD4053, 0xFF7E8B)
+        case .green: return Brand.adaptive(0x0B9C72, 0x41CBA3)
+        case .yellow: return Brand.adaptive(0xF2B72B, 0xF7C259)
+        case .gray: return Brand.adaptive(0x8596AA, 0x91A4BB)
+        case .white: return Brand.surface
+        }
+    }
+    var surface: Color {
+        switch self {
+        case .red: return Brand.adaptive(0xFFF0F2, 0x432630)
+        case .green: return Brand.adaptive(0xE9FAF3, 0x123A34)
+        case .yellow: return Brand.adaptive(0xFFF7DD, 0x41341C)
+        case .gray: return Brand.adaptive(0xF0F3F7, 0x273648)
+        case .white: return Brand.surface
+        }
+    }
+}
+
+private struct Feedback {
+    let tone: Signal
+    let title: String
+    let detail: String
+    let symbol: String
+
+    init(_ tone: Signal, _ title: String, _ detail: String, _ symbol: String) {
+        self.tone = tone
+        self.title = title
+        self.detail = detail
+        self.symbol = symbol
+    }
+}
+
 
 private struct Workspace: Decodable, Identifiable {
     let name: String
@@ -140,6 +209,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var deadline: Date
     @Published var phase: Phase = .missing
     @Published var message = ""
+    @Published var incompleteRun = false
     @Published var busy = false
     @Published var checking = false
     @Published var installing = false
@@ -155,6 +225,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var configuring = false
     @Published var setupMessage = ""
     @Published var setupFailed = false
+    @Published var copiedKey = false
     @Published var pendingUpdate: UpdatePlan?
     @Published var updateNote = ""
     @Published var automatic: Bool {
@@ -222,6 +293,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     func deviceAction(_ action: String, path: String? = nil) {
         guard !busy && !active && !installing && !configuring else { return }
         configuring = true
+        copiedKey = false
         setupFailed = false
         setupMessage = action == "public-key" ? "正在读取本机公钥…" : "正在连接并验证设备…"
         let args = ["scripts/portal.py", action] + (path.map { [$0] } ?? [])
@@ -236,10 +308,11 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                 } else if action == "public-key", let item = try? JSONDecoder().decode(DeviceKey.self, from:data) {
                     NSPasteboard.general.clearContents()
                     let copied = NSPasteboard.general.setString(item.key, forType: .string)
+                    self.copiedKey = copied
                     self.setupFailed = !copied
-                    self.setupMessage = copied ? "已复制公钥。请发给管理员，获取这台 Mac 的接入文件。" : "复制失败，请重试。"
+                    self.setupMessage = copied ? "请将整行公钥私下发给管理员，获取接入文件。" : "复制失败，请重试。"
                 } else if let info = try? JSONDecoder().decode(Imported.self, from:data) {
-                    self.setupMessage = "已连接 · " + info.imported.joined(separator:"、")
+                    self.setupMessage = "已导入 " + String(info.imported.count) + " 个工作区。"
                     if let ws = info.imported.first { self.selected = ws }
                     self.discover()
                 } else {
@@ -420,29 +493,84 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         if number(workers) == nil { return "并行 Agent 数请填正整数。" }
         if mode == .fixed && number(batches) == nil { return "领取块数请填正整数。" }
         if mode == .timed && TimeInterval(cutoff) <= Date().timeIntervalSince1970 {
-            return "已到截止时间，请设置新的截止时间。"
+            return "截止时间已过，请选择未来的时间。"
         }
         return nil
     }
 
-    var summary: String {
-        if installing { return "正在安装新版，完成后将重新打开应用。" }
-        if !notice.isEmpty { return notice }
-        if active { return message }
-        if !recoveryNote.isEmpty { return recoveryNote }
-        if phase == .error && !message.isEmpty { return message }
-        if fetching && current == nil { return "正在读取工作区…" }
-        if !connected { return "连接成功后即可开始标注。" }
-        if let invalid = validation {
-            if timedEnd {
-                return message + " 重新领取请调整时间。"
-            }
-            return invalid
+    var hasConnectionProblem: Bool {
+        !connectionError.isEmpty && !connectionError.hasPrefix("请先导入")
+    }
+
+    // Choose the title, detail, symbol, and color together, even when multiple events overlap.
+    var taskFeedback: Feedback {
+        if installing {
+            return Feedback(.yellow, "更新中", "安装完成后将重新打开应用。", "arrow.down.circle.fill")
         }
-        if !message.isEmpty && selected == lastRunWorkspace { return message }
-        if mode == .fixed, let n = number(batches) { return "本轮最多领取 \(n) 块，达到上限后完成在途任务。" }
-        if mode == .timed { return "按本机时间停止领取，已领取的块会继续处理并提交。" }
-        return "优先领取普通块，首次失败的块排到队尾。"
+        if busy {
+            return active
+                ? Feedback(.yellow, "停止领取", "正在通知本机任务收尾。", "hourglass")
+                : Feedback(.yellow, "启动中", "正在启动本机任务。", "hourglass")
+        }
+        if !notice.isEmpty {
+            return Feedback(.red, active ? "停止失败" : "启动失败", notice, Phase.error.symbol)
+        }
+        if active { return Feedback(phase.tone, phase.rawValue, message, phase.symbol) }
+        if !recoveryNote.isEmpty {
+            return Feedback(.yellow, "待确认", recoveryNote, Phase.delivering.symbol)
+        }
+        if connected, let problem = validation, !timedEnd || number(workers) == nil {
+            return Feedback(.red, "检查设置", problem, Phase.error.symbol)
+        }
+        if phase == .error && !message.isEmpty {
+            return Feedback(.red, phase.rawValue, message, phase.symbol)
+        }
+        if fetching && current == nil {
+            return Feedback(.yellow, "连接中", "正在读取工作区…", "network")
+        }
+        if !connected {
+            let hint = hasConnectionProblem ? "请打开「连接设置」核对接入信息。" : "连接服务器后即可开始标注。"
+            return Feedback(.gray, "未连接", hint, Phase.missing.symbol)
+        }
+        if !message.isEmpty && selected == lastRunWorkspace {
+            let detail = timedEnd ? message + " 再次领取请调整时间。" : message
+            if incompleteRun && (phase == .done || phase == .stopped) {
+                return Feedback(.yellow, phase.rawValue, detail, "exclamationmark.circle.fill")
+            }
+            return Feedback(phase.tone, phase.rawValue, detail, phase.symbol)
+        }
+        let hint: String
+        if mode == .fixed, let n = number(batches) {
+            hint = "本轮最多领取 \(n) 块，每次领取都计入上限。"
+        } else if mode == .timed {
+            hint = "按本机时间停领，已领取的块会继续处理并提交。"
+        } else {
+            hint = "普通块优先，首次失败的块排到队尾。"
+        }
+        return Feedback(.white, Phase.ready.rawValue, hint, Phase.ready.symbol)
+    }
+
+    var setupFeedback: Feedback {
+        if active { return Feedback(.gray, "任务运行中", "任务结束后可更改连接。", "lock.fill") }
+        if configuring { return Feedback(.yellow, "处理中", setupMessage, "hourglass") }
+        if setupFailed { return Feedback(.red, "操作失败", setupMessage, Phase.error.symbol) }
+        if copiedKey { return Feedback(.green, "已复制公钥", setupMessage, "checkmark.circle.fill") }
+        if fetching { return Feedback(.yellow, "连接中", "正在核对设备和工作区。", "network") }
+        if connected {
+            let detail = setupMessage.isEmpty ? "下次打开应用时会自动连接。" : setupMessage
+            return Feedback(.green, "已连接", detail, "checkmark.circle.fill")
+        }
+        if hasConnectionProblem {
+            return Feedback(.red, "连接失败", connectionError, Phase.error.symbol)
+        }
+        return Feedback(.white, "首次接入", "每台 Mac 单独登记，私钥保存在本机。", "info.circle")
+    }
+
+    func openSetup() {
+        setupMessage = ""
+        copiedKey = false
+        setupFailed = false
+        showSetup = true
     }
 
     func refresh() {
@@ -450,6 +578,8 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         let local = folder.appendingPathComponent(".local")
         guard let info: Scheduler = read(local.appendingPathComponent("scheduler.json")) else {
             active = false
+            incompleteRun = false
+            message = ""
             phase = connected ? .ready : .missing
             return
         }
@@ -459,6 +589,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         let latest: Progress? = read(local.appendingPathComponent("run-state.json"))
         let state = latest?.pid == info.pid ? latest : nil
         active = running
+        incompleteRun = !running && ((state?.failed ?? 0) > 0 || (state?.requeued ?? 0) > 0)
         startWorkspace = info.workspace
         let actual = state?.workspace ?? info.workspace
         let moved = lastRunWorkspace != actual
@@ -524,7 +655,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             let counts = "完成 \(s.completed) 块" + (s.failed > 0 ? "，未完成 \(s.failed) 块" : "")
                     + ((s.requeued ?? 0) > 0 ? "，回队 \(s.requeued ?? 0) 次" : "")
             switch s.reason {
-            case "quota": phase = .quota; message = "Codex 额度用尽，已停止领取。" + counts
+            case "quota": phase = .quota; message = "额度恢复后点「开始标注」。" + counts
             case "circuit_open": phase = .error; message = "连续 3 次试领失败。请排查后手动启动。" + counts
             case "storage": phase = .error; message = "本机存储不可用。请检查磁盘空间和目录权限。"
             case "local_error": phase = .error; message = "本机执行失败，已停领。请查看本机日志。"
@@ -627,56 +758,228 @@ private struct ActionStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
-        let fill = enabled ? (primary ? Brand.solid : Brand.danger.opacity(0.08)) : Brand.surface
-        let text = enabled ? (primary ? Color.white : Brand.danger) : Brand.muted.opacity(0.62)
-        let border = enabled ? (primary ? Color.clear : Brand.danger.opacity(0.4)) : Brand.line
+        let fill = enabled ? (primary ? Brand.solid : Brand.surface) : Brand.inactive
+        let text = enabled ? (primary ? Color.white : Brand.ink) : Brand.subdued
+        let border = enabled ? (primary ? Color.clear : Brand.accent) : Brand.line
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         return configuration.label
             .font(.system(size: 15, weight: .semibold))
-            .frame(maxWidth: .infinity, minHeight: 43)
+            .frame(maxWidth: .infinity, minHeight: 45)
             .foregroundStyle(text)
-            .background(fill, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(border))
+            .background(fill, in: shape)
+            .overlay(shape.strokeBorder(border))
             .opacity(configuration.isPressed ? 0.75 : 1)
-            .contentShape(Rectangle())
+            .contentShape(shape)
     }
 }
 
 private struct NumberBox: View {
     @Binding var value: String
-    var name: String
-    var stepper = false
-    func change(_ amount: Int) {
+    let name: String
+    let invalid: Bool
+    let locked: Bool
+
+    private func step(_ amount: Int) {
         let prior = max(1, min(9999, Int(value) ?? 1))
         value = String(max(1, min(9999, prior + amount)))
     }
-    func control(_ plus: Bool) -> some View {
-        Button(action: { change(plus ? 1 : -1) }) {
+
+    private func control(_ plus: Bool) -> some View {
+        let atLimit = plus ? (Int(value) ?? 0) >= 9999 : (Int(value) ?? 2) <= 1
+        return Button { step(plus ? 1 : -1) } label: {
             Image(systemName: plus ? "plus" : "minus")
                 .font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.accent)
-                .frame(width: 36, height: 30).contentShape(Rectangle())
+                .frame(width: 32, height: 30).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel((plus ? "增加" : "减少") + name)
-         .disabled(plus ? (Int(value) ?? 0) >= 9999 : (Int(value) ?? 2) <= 1)
+         .disabled(locked || atLimit)
     }
+
     var body: some View {
         HStack(spacing: 0) {
-            if stepper { control(false); Brand.line.frame(width: 1, height: 16) }
-            TextField("", text: $value)
-                .textFieldStyle(.plain).multilineTextAlignment(.center)
-                .font(.system(size: 15, weight: .medium).monospacedDigit())
-                .accessibilityLabel(name).frame(width: stepper ? 68 : 55)
-            if stepper { Brand.line.frame(width: 1, height: 16); control(true) }
+            control(false)
+            Brand.line.frame(width: 1, height: 16)
+            Group {
+                if locked {
+                    Text(value).lineLimit(1).minimumScaleFactor(0.7)
+                        .accessibilityLabel(name).accessibilityValue(value)
+                } else {
+                    TextField("", text: $value)
+                        .textFieldStyle(.plain).multilineTextAlignment(.center).accessibilityLabel(name)
+                }
+            }
+            .font(.system(size: 15, weight: .semibold).monospacedDigit())
+            .frame(width: 58)
+            Brand.line.frame(width: 1, height: 16)
+            control(true)
         }
         .frame(height: 30)
-        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.line))
+        .background(locked ? Brand.inactive : Brand.surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(invalid ? Signal.red.mark : Brand.outline))
     }
 }
 
 private extension View {
     func panelCard() -> some View {
-        self.padding(.horizontal, 18)
-            .background(Brand.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Brand.line))
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return self.background(Brand.surface, in: shape)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Brand.line))
+            .shadow(color: Brand.shadow.opacity(0.055), radius: 5, x: 0, y: 2)
+    }
+
+    func utilityButton() -> some View {
+        self.font(.system(size: 13, weight: .medium))
+            .padding(.horizontal, 12).frame(height: 31)
+            .background(Brand.surface, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.outline))
+            .contentShape(Rectangle())
+    }
+}
+
+private struct StatusStrip: View {
+    let feedback: Feedback
+    var expandable = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: feedback.symbol)
+                .font(.system(size: 17, weight: .medium)).frame(width: 19)
+                .accessibilityHidden(true)
+            Text(feedback.title)
+                .font(.system(size: 13.5, weight: .semibold)).fixedSize()
+            feedback.tone.ink.opacity(0.28).frame(width: 1, height: 15)
+            Text(verbatim: feedback.detail)
+                .font(.system(size: 12.5)).lineSpacing(2)
+                .lineLimit(expandable ? nil : 2).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(feedback.detail)
+        }
+        .foregroundStyle(feedback.tone.ink)
+        .padding(.horizontal, 18).padding(.vertical, 8)
+        .frame(minHeight: 52)
+        .background { feedback.tone.surface }
+        .overlay(alignment: .top) { Brand.line.frame(height: 1) }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct ProgressSummary: View {
+    let workspace: Workspace
+
+    private func metric(_ title: String, _ count: Int, _ color: Color) -> some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Circle().fill(color).frame(width: 8, height: 8)
+                Text(title).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Brand.muted)
+            }
+            Text(count.formatted()).font(.system(size: 20, weight: .semibold, design: .rounded))
+                .lineLimit(1).minimumScaleFactor(0.65)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title) \(count) 块")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(String(format: "%.2f%%", workspace.ratio * 100))
+                    .font(.system(size: 29, weight: .semibold, design: .rounded))
+                Text("完成率").font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.muted)
+                Spacer(minLength: 6)
+                Text("共 \(workspace.blocks.formatted()) 块")
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.muted)
+            }.lineLimit(1).minimumScaleFactor(0.8).accessibilityElement(children: .combine)
+            GeometryReader { frame in
+                let unit = frame.size.width / CGFloat(max(1, workspace.blocks))
+                HStack(spacing: 0) {
+                    Signal.green.mark.frame(width: unit * CGFloat(workspace.done))
+                    Signal.yellow.mark.frame(width: unit * CGFloat(workspace.running))
+                    Brand.pending.frame(width: unit * CGFloat(workspace.pending))
+                    Signal.red.mark.frame(width: unit * CGFloat(workspace.errors))
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Brand.track).clipShape(Capsule())
+            }
+            .frame(height: 9).padding(.top, 9).accessibilityHidden(true)
+            HStack(spacing: 0) {
+                metric("已完成", workspace.done, Signal.green.mark)
+                Brand.line.frame(width: 1, height: 33)
+                metric("进行中", workspace.running, Signal.yellow.mark)
+                Brand.line.frame(width: 1, height: 33)
+                metric("待领取", workspace.pending, Brand.pending)
+                Brand.line.frame(width: 1, height: 33)
+                metric("异常", workspace.errors, Signal.red.mark)
+            }.padding(.top, 16)
+        }.monospacedDigit()
+    }
+}
+
+private struct ConnectionLabel: View {
+    @ObservedObject var model: Controller
+
+    var body: some View {
+        let tone: Signal = model.connected ? .green : .gray
+        return HStack(spacing: 6) {
+            Circle().fill(tone.mark).frame(width: 8, height: 8)
+            Text(model.connectionTitle).lineLimit(1).truncationMode(.middle)
+                .font(.system(size: 12.5, weight: .medium)).foregroundStyle(tone.ink)
+        }.help(model.connectionTitle)
+    }
+}
+
+private struct ConnectionSheet: View {
+    @ObservedObject var model: Controller
+
+    private func connectionStep(_ number: Int, _ title: String, _ hint: String,
+                                _ action: String, perform: @escaping () -> Void) -> some View {
+        HStack(spacing: 12) {
+            Text(String(number)).font(.system(size: 14, weight: .bold, design: .rounded))
+                .foregroundStyle(Brand.accent).frame(width: 27, height: 27)
+                .background(Brand.selector, in: Circle())
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(.system(size: 14, weight: .semibold))
+                Text(hint).font(.system(size: 12)).foregroundStyle(Brand.muted)
+            }
+            Spacer(minLength: 0)
+            Button(action: perform) {
+                Text(action).frame(width: 96).utilityButton()
+            }.fixedSize().buttonStyle(.plain).foregroundStyle(Brand.accent)
+                .disabled(model.frozen || model.fetching)
+        }.padding(.horizontal, 18).frame(height: 76)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 17) {
+            HStack {
+                Text("连接设置").font(.system(size: 19, weight: .semibold)).fixedSize()
+                Spacer(minLength: 14)
+                ConnectionLabel(model: model)
+            }
+            VStack(spacing: 0) {
+                connectionStep(1, "申请设备权限", "将本机公钥私下发给管理员。", "复制本机公钥") {
+                    model.deviceAction("public-key")
+                }
+                Brand.line.frame(height: 1).padding(.horizontal, 18)
+                connectionStep(2, "验证并连接", "选择管理员发来的 .device.json 文件。", "导入接入文件…") {
+                    model.importProfile()
+                }
+                StatusStrip(feedback: model.setupFeedback, expandable: true)
+            }.panelCard()
+            HStack(spacing: 10) {
+                Button("查看本机日志") { NSWorkspace.shared.open(model.local) }.buttonStyle(.link).foregroundStyle(Brand.accent)
+                Spacer()
+                Button("重新连接") {
+                    model.openSetup()
+                    model.discover()
+                }.disabled(model.configuring || model.fetching || model.busy)
+                Button("完成") { model.showSetup = false }
+                    .keyboardShortcut(.defaultAction).disabled(model.configuring)
+            }
+        }
+        .font(.system(size: 13.5)).padding(22).frame(width: 486)
+        .foregroundStyle(Brand.ink).tint(Brand.accent).background(Brand.canvas)
+        .interactiveDismissDisabled(model.configuring)
     }
 }
 
@@ -695,98 +998,43 @@ private struct Panel: View {
     private var header: some View {
         HStack(spacing: 10) {
             if let icon = Self.icon {
-                Image(nsImage: icon).resizable().interpolation(.high).frame(width: 52, height: 52)
+                Image(nsImage: icon).resizable().interpolation(.high).frame(width: 53, height: 53)
                     .accessibilityHidden(true)
             }
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     Text("AI4S 论文标注").font(.system(size: 20, weight: .semibold))
-                    Text("v" + appVersion).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Brand.muted)
+                    Text("v" + appVersion).font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.muted)
                 }
-                HStack(spacing:6) {
-                    Circle().fill(model.connected ? Brand.success : Brand.muted).frame(width:7,height:7)
-                    Text(model.connectionTitle).lineLimit(1).truncationMode(.middle)
-                        .font(.system(size:12.5, weight:.medium)).foregroundStyle(model.connected ? Brand.success : Brand.muted)
-                }
+                ConnectionLabel(model: model)
             }
-            Spacer(minLength:8)
-            Button { model.showSetup = true } label: {
-                Label("连接设置", systemImage:"slider.horizontal.3")
-                    .font(.system(size:13, weight:.medium))
-                    .padding(.horizontal,11).frame(height:30)
-                    .background(Brand.surface, in:RoundedRectangle(cornerRadius:8))
-                    .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(Brand.line))
-                    .contentShape(Rectangle())
+            Spacer(minLength: 8)
+            Button { model.openSetup() } label: {
+                Label("连接设置", systemImage: "slider.horizontal.3").utilityButton()
             }.fixedSize().buttonStyle(.plain).foregroundStyle(Brand.accent).disabled(model.installing)
-        }.frame(height:54).padding(.leading,-4)
-    }
-
-    fileprivate var setup: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text("连接标注服务器").font(.system(size:19, weight:.semibold))
-                Spacer()
-                Circle().fill(model.connected ? Brand.success : Brand.muted).frame(width:7, height:7)
-                Text(model.connected ? "已连接" : "未连接").foregroundStyle(Brand.muted)
-            }
-            VStack(alignment:.leading, spacing: 0) {
-                HStack {
-                    VStack(alignment:.leading, spacing:5) {
-                        Text("1   将本机公钥发给管理员").fontWeight(.semibold)
-                        Text("私钥保存在这台 Mac 上。").font(.system(size:12)).foregroundStyle(Brand.muted)
-                    }
-                    Spacer()
-                    Button("复制本机公钥") { model.deviceAction("public-key") }
-                }.frame(height:72)
-                Brand.line.frame(height:1)
-                HStack {
-                    VStack(alignment:.leading, spacing:5) {
-                        Text("2   导入管理员发来的文件").fontWeight(.semibold)
-                        Text("验证成功后，下次打开会自动连接。").font(.system(size:12)).foregroundStyle(Brand.muted)
-                    }
-                    Spacer()
-                    Button("导入接入文件…") { model.importProfile() }
-                }.frame(height:72)
-            }.panelCard().disabled(model.frozen || model.fetching)
-            HStack(alignment:.top,spacing:7) {
-                if model.configuring { ProgressView().controlSize(.small) }
-                Text(model.active ? "任务运行期间无法更改连接。" : model.setupMessage)
-                    .font(.system(size:12.5)).foregroundStyle(model.setupFailed ? Brand.danger : Brand.muted)
-                    .lineLimit(3).textSelection(.enabled).fixedSize(horizontal:false, vertical:true)
-            }.frame(minHeight:30, alignment:.top)
-            HStack {
-                Button("查看本机日志") { NSWorkspace.shared.open(model.local) }
-                    .buttonStyle(.link)
-                Spacer()
-                Button("重新连接") { model.setupMessage = ""; model.discover() }
-                    .disabled(model.configuring || model.fetching || model.busy)
-                Button("完成") { model.showSetup = false }
-                    .keyboardShortcut(.defaultAction).disabled(model.configuring)
-            }
-        }.font(.system(size:13.5)).padding(24).frame(width:455)
-        .foregroundStyle(Brand.ink).background(Brand.canvas).interactiveDismissDisabled(model.configuring)
+        }.frame(height: 50).padding(.leading, -4)
     }
 
     private var workspaceSelector: some View {
-        HStack(spacing: 10) {
-            Text("工作区").font(.system(size: 14, weight: .semibold))
+        HStack(spacing: 11) {
+            Text("工作区").font(.system(size: 16, weight: .semibold))
             if !model.workspaces.isEmpty && (model.connected || model.workspaces.count > 1) {
                 Menu {
                     Picker("工作区", selection: $model.selected) {
                         ForEach(model.workspaces) { ws in Text(ws.name).tag(ws.name) }
                     }.pickerStyle(.inline)
                 } label: {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         Text(model.selected).lineLimit(1).truncationMode(.middle)
                         Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold))
                     }
-                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.accent)
-                    .padding(.horizontal, 10).frame(height: 26)
-                    .background(Brand.accent.opacity(0.085), in: RoundedRectangle(cornerRadius: 6))
+                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(Brand.accent)
+                    .padding(.horizontal, 11).frame(height: 28)
+                    .background(Brand.selector, in: RoundedRectangle(cornerRadius: 7))
                     .contentShape(Rectangle())
                 }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-                .frame(maxWidth: 184, alignment: .leading)
+                .frame(maxWidth: 194, alignment: .leading)
                 .disabled(model.busy || model.fetching || model.installing || model.configuring)
                 .accessibilityLabel("选择工作区").accessibilityValue(model.selected)
                 .help(model.active ? "切换查看进度，本机任务保持不变" : "选择工作区")
@@ -797,165 +1045,130 @@ private struct Panel: View {
                     HStack(spacing: 4) {
                         Text("进度看板")
                         Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold))
-                    }.font(.system(size: 12.5, weight: .medium))
+                    }.font(.system(size: 13, weight: .medium))
                 }.buttonStyle(.plain).foregroundStyle(Brand.accent).help("在浏览器中打开服务器看板")
+                Brand.line.frame(width: 1, height: 15)
             }
             Button { model.discover() } label: {
                 Group {
                     if model.fetching { ProgressView().controlSize(.small) }
                     else { Image(systemName: "arrow.clockwise").font(.system(size: 14, weight: .medium)) }
-                }.frame(width: 26, height: 26).contentShape(Rectangle())
+                }.frame(width: 26, height: 28).contentShape(Rectangle())
             }
             .buttonStyle(.plain).foregroundStyle(Brand.accent)
             .help("刷新工作区和进度").disabled(model.fetching || model.busy || model.installing)
             .accessibilityLabel("刷新工作区和进度")
-        }
+        }.frame(height: 28)
     }
 
-    private func metric(_ title: String, _ value: Int, color: Color = Brand.ink) -> some View {
-        VStack(spacing: 3) {
-            Text(value.formatted()).font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(color).lineLimit(1).minimumScaleFactor(0.8)
-            Text(title).font(.system(size: 12)).foregroundStyle(Brand.muted)
-        }.frame(maxWidth: .infinity)
-         .accessibilityElement(children: .ignore).accessibilityLabel("\(title) \(value) 块")
+    private var emptyProgress: some View {
+        let waiting = model.phase == .waiting
+        let problem = model.hasConnectionProblem
+        let tone: Signal = waiting || model.fetching ? .yellow : (problem ? .red : .gray)
+        let title = waiting ? "正在重新连接" : (model.fetching ? "正在读取工作区" : (problem ? "无法读取进度" : "连接后查看工作区进度"))
+        let detail = waiting ? "连接恢复后自动刷新进度。" : (model.fetching ? "" : (problem ? model.connectionError : "首次使用请在「连接设置」中申请设备权限。"))
+        return VStack(spacing: 8) {
+            Image(systemName: waiting ? "wifi.slash" : (problem && !model.fetching ? "exclamationmark.triangle" : "network"))
+                .font(.system(size: 25)).foregroundStyle(tone.ink).accessibilityHidden(true)
+            Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(tone.ink)
+            if !detail.isEmpty {
+                Text(detail).font(.system(size: 13)).foregroundStyle(Brand.muted)
+                    .multilineTextAlignment(.center).lineLimit(3).textSelection(.enabled).help(detail)
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var progressCard: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 10) {
             workspaceSelector
-            if model.connected, let w = model.current {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(String(format: "%.2f%%", w.ratio * 100))
-                        .font(.system(size: 26, weight: .semibold)).foregroundStyle(Brand.accent)
-                    Spacer(minLength: 0)
-                    Text("已完成 \(w.done.formatted()) / \(w.blocks.formatted()) 块")
-                        .font(.system(size: 13)).foregroundStyle(Brand.muted)
-                }.lineLimit(1).minimumScaleFactor(0.85).padding(.top, 10)
-                GeometryReader { geo in
-                    let width = geo.size.width / CGFloat(max(1,w.blocks))
-                    HStack(spacing:0) {
-                        Brand.accent.frame(width: width * CGFloat(w.done))
-                        Brand.success.frame(width: width * CGFloat(w.running))
-                        Brand.track
-                        Brand.danger.frame(width: width * CGFloat(w.errors))
-                    }.clipShape(Capsule())
-                }
-                .frame(height: 7).padding(.top, 8).accessibilityHidden(true)
-                HStack(spacing: 0) {
-                    metric("已完成", w.done, color: Brand.accent)
-                    Brand.line.frame(width: 1, height: 26)
-                    metric("进行中", w.running, color: w.running > 0 ? Brand.success : Brand.ink)
-                    Brand.line.frame(width: 1, height: 26)
-                    metric("待领取", w.pending)
-                    Brand.line.frame(width: 1, height: 26)
-                    metric("异常", w.errors, color: w.errors > 0 ? Brand.danger : Brand.ink)
-                }.padding(.top, 17)
+            if model.connected, let workspace = model.current {
+                ProgressSummary(workspace: workspace)
             } else {
-                VStack(spacing: 10) {
-                    Image(systemName: model.fetching ? "network" : "network.slash")
-                        .font(.system(size: 23)).accessibilityHidden(true)
-                    Text(model.fetching ? "正在连接标注服务器…" : (model.phase == .waiting ? "正在尝试重新连接标注服务器…" : (model.connectionError.isEmpty ? "请先连接标注服务器" : model.connectionError)))
-                        .multilineTextAlignment(.center).lineLimit(3).textSelection(.enabled)
-                }.font(.system(size: 13)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyProgress
             }
         }
-        .monospacedDigit().padding(.vertical, 15).frame(height: 174, alignment: .top)
+        .padding(.horizontal, 18).padding(.vertical, 15)
+        .frame(height: 186, alignment: .top)
         .panelCard()
     }
 
     private func modeButton(_ choice: ClaimMode) -> some View {
         let selected = model.mode == choice
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         return Button { model.mode = choice } label: {
-            Text(choice.title).font(.system(size: 12.5, weight: .medium))
+            Text(choice.title).font(.system(size: 13.5, weight: selected ? .semibold : .medium))
                 .foregroundStyle(selected ? Brand.accent : Brand.muted)
-                .frame(width: 82, height: 27)
-                .background(selected ? Brand.surface : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? Brand.line : Color.clear))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .background(selected ? Brand.surface : Color.clear, in: shape)
+                .overlay(shape.strokeBorder(selected ? Brand.outline : Color.clear))
+                .contentShape(shape)
+        }
+        .buttonStyle(ModeStyle()).accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(model.frozen)
+    }
+
+    // Keep the selected mode legible when the active task locks the controls.
+    private struct ModeStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.opacity(configuration.isPressed ? 0.7 : 1)
+        }
+    }
+
+    private var scope: some View {
+        HStack(spacing: 8) {
+            Image(systemName: model.mode == .timed ? "clock" : (model.mode == .current ? "tray" : "square.stack"))
+                .font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.muted).accessibilityHidden(true)
+            Text(model.scopeDescription)
+                .foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle).help(model.scopeDescription)
+            Spacer(minLength: 0)
+            if model.mode == .fixed {
+                Text("上限").foregroundStyle(Brand.muted)
+                NumberBox(value: $model.batches, name: "本轮领取上限",
+                          invalid: model.number(model.batches) == nil, locked: model.frozen)
+                Text("块")
+            } else if model.mode == .timed {
+                let pastDue = !model.active && !model.timedEnd && TimeInterval(model.cutoff) <= Date().timeIntervalSince1970
+                Text("截止").foregroundStyle(pastDue ? Signal.red.ink : Brand.muted)
+                if model.frozen {
+                    Text(Self.deadlineText.string(from: model.deadline)).monospacedDigit()
+                } else {
+                    DatePicker("领取截止时间", selection: $model.deadline, displayedComponents: [.date, .hourAndMinute])
+                        .datePickerStyle(.compact).labelsHidden().fixedSize()
+                        .environment(\.locale, Locale(identifier: "zh_CN"))
+                        .accessibilityLabel("领取截止时间")
+                        .help("按这台 Mac 的本地日期和时间停止领取，已领取的块正常完成。")
+                        .padding(2).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(pastDue ? Signal.red.mark : Color.clear))
+                }
+            }
+        }.font(.system(size: 13, weight: .medium)).frame(height: 32)
     }
 
     private var settings: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("并行 Agent 数")
-                Spacer()
-                NumberBox(value: $model.workers, name: "并行数", stepper: true)
-            }
-            .frame(height: 46).help("每个 Agent 同时处理 1 块")
-            Brand.line.frame(height: 1)
-            HStack(spacing: 8) {
-                Text("领取方式")
-                Spacer()
+            VStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Text("本机任务").font(.system(size: 16, weight: .semibold))
+                    Spacer()
+                    Text("并行 Agent 数").font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.muted)
+                    NumberBox(value: $model.workers, name: "并行 Agent 数",
+                              invalid: model.number(model.workers) == nil, locked: model.frozen)
+                }.frame(height: 30).help("每个 Agent 同时处理 1 块")
                 HStack(spacing: 0) {
                     ForEach(ClaimMode.allCases, id: \.self) { choice in modeButton(choice) }
                 }
-                .padding(2).background(Brand.track, in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("领取方式")
-            }.frame(height: 46)
-            Brand.line.frame(height: 1)
-            HStack(spacing: 8) {
-                Image(systemName: model.mode == .timed ? "clock" : (model.mode == .current ? "tray" : "tray.2"))
-                    .font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.accent)
-                Text(model.scopeDescription)
-                    .font(.system(size:13,weight:.medium)).foregroundStyle(Brand.muted)
-                    .lineLimit(1).truncationMode(.middle).help(model.scopeDescription)
-                Spacer(minLength: 4)
-                if model.mode == .fixed {
-                    Text("上限").foregroundStyle(Brand.muted)
-                    NumberBox(value: $model.batches, name: "本轮领取上限")
-                    Text("块")
-                } else if model.mode == .timed {
-                    Text("截止").foregroundStyle(Brand.muted)
-                    if model.active {
-                        Text(Self.deadlineText.string(from:model.deadline))
-                            .monospacedDigit().fontWeight(.medium)
-                    } else {
-                        DatePicker("领取截止时间", selection:$model.deadline, displayedComponents:[.date,.hourAndMinute])
-                            .datePickerStyle(.compact).labelsHidden().fixedSize()
-                            .environment(\.locale, Locale(identifier:"zh_CN"))
-                            .accessibilityLabel("领取截止时间")
-                            .help("按这台 Mac 的本地日期和时间停止领取，已领取的块正常完成。")
-                    }
-                }
-            }.frame(height:46)
+                .padding(3).background(Brand.track, in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityElement(children: .contain).accessibilityLabel("领取方式")
+                scope
+            }.padding(.horizontal, 18).padding(.top, 16).padding(.bottom, 12)
+            StatusStrip(feedback: model.taskFeedback)
         }
-        .font(.system(size: 14, weight: .medium)).panelCard().disabled(model.frozen)
-    }
-
-    private var status: some View {
-        let invalid = model.connected && model.validation != nil && !model.timedEnd
-        let commandFailed = !model.notice.isEmpty && !model.busy
-        let warn = invalid || commandFailed || model.phase == .error
-        let tint = warn ? Brand.danger : model.phase.tint
-        let title: String
-        if commandFailed { title = model.active ? "停止失败" : "启动失败" }
-        else if invalid { title = "检查设置" }
-        else if model.busy { title = model.active ? "收尾中" : "启动中" }
-        else if !model.connected && !model.active && model.phase != .error { title = "未启动" }
-        else { title = model.phase.rawValue }
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("本机任务").font(.system(size: 14, weight: .semibold))
-                Text(model.summary).font(.system(size: 12.5))
-                    .foregroundStyle(warn ? Brand.danger : Brand.muted)
-                    .lineLimit(2).help(model.summary)
-            }
-            Spacer(minLength: 0)
-            HStack(spacing: 5) {
-                Circle().fill(tint).frame(width: 6, height: 6)
-                Text(title).font(.system(size: 12.5, weight: .medium)).foregroundStyle(tint)
-            }.padding(.horizontal,10).padding(.vertical,6)
-                .background(tint.opacity(0.08), in:Capsule()).fixedSize()
-        }.frame(height: 72).padding(.horizontal, 3)
+        .panelCard()
     }
 
     private var actions: some View {
         HStack(spacing: 12) {
             if model.needsSetup {
-                Button { model.showSetup = true } label: {
+                Button { model.openSetup() } label: {
                     Label("连接服务器", systemImage: "link")
                 }.buttonStyle(ActionStyle(primary:true)).disabled(model.frozen)
             } else {
@@ -967,7 +1180,7 @@ private struct Panel: View {
                 Label("停止领取", systemImage: "stop.fill")
             }.buttonStyle(ActionStyle(primary: false))
                 .disabled(model.busy || !model.active || model.phase == .finishing)
-                .help("停止领取，完成已领取的块后停止")
+                .help("停止领取新块，已领的块继续处理并提交")
         }
     }
 
@@ -978,8 +1191,13 @@ private struct Panel: View {
                 .help("启动时和每 6 小时检查正式版，本机任务结束后安装并重启。")
             Spacer(minLength:0)
             if model.checking || model.installing { ProgressView().controlSize(.small) }
-            Text(model.updateStatus).font(.system(size:12)).lineLimit(1)
-                .foregroundStyle(Brand.muted).help(model.updateStatus)
+            if !model.updateStatus.isEmpty {
+                let failure = !model.updateNote.isEmpty && !model.checking && !model.installing && model.pendingUpdate == nil
+                HStack(spacing: 4) {
+                    if failure { Image(systemName: "exclamationmark.triangle.fill") }
+                    Text(model.updateStatus).lineLimit(1).help(model.updateStatus)
+                }.font(.system(size: 12)).foregroundStyle(failure ? Signal.yellow.ink : Brand.muted)
+            }
             if !model.installing && !model.checking {
                 Button { model.checkUpdates() } label: {
                     Label("检查更新", systemImage:"arrow.down.circle").font(.system(size:12.5,weight:.medium))
@@ -993,15 +1211,14 @@ private struct Panel: View {
         VStack(spacing: 0) {
             header.padding(.bottom, 12)
             progressCard
-            status
-            settings
-            actions.padding(.top, 16)
-            updateBar.padding(.top, 12)
+            settings.padding(.top, 14)
+            actions.padding(.top, 15)
+            updateBar.padding(.top, 10)
         }
-        .padding(.horizontal, 22).padding(.top, 12).padding(.bottom, 15)
+        .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 12)
         .frame(width: Brand.size.width, height: Brand.size.height)
         .foregroundStyle(Brand.ink).tint(Brand.accent).background(Brand.canvas)
-        .sheet(isPresented:$model.showSetup) { setup }
+        .sheet(isPresented:$model.showSetup) { ConnectionSheet(model: model) }
         .alert(item: $model.updateDialog) { dialog in
             if let plan = dialog.plan {
                 return Alert(title:Text(dialog.title), message:Text(dialog.text),
@@ -1083,7 +1300,7 @@ private struct Panel: View {
         let panel = Panel(model: model)
         #if DEBUG
         let setupOnly = ProcessInfo.processInfo.environment["PANEL_PREVIEW"]?.contains("setup") == true
-        let host = NSHostingView(rootView:setupOnly ? AnyView(panel.setup) : AnyView(panel))
+        let host = NSHostingView(rootView:setupOnly ? AnyView(ConnectionSheet(model: model)) : AnyView(panel))
         #else
         let host = NSHostingView(rootView:panel)
         #endif
@@ -1110,6 +1327,18 @@ private struct Panel: View {
             model.selected = "2026"
             model.phase = .ready
             precondition(model.arguments(start:true)?.contains("2026") == true)
+            if dest.contains("large") {
+                model.workspaces[0] = Workspace(name:"2026", blocks:123456, done:121080, errors:211, running:23, device:"mac-laboratory-team-device-00001")
+            }
+            if dest.contains("zero") {
+                model.workspaces[0] = Workspace(name:"2026", blocks:0, done:0, errors:0, running:0, device:"mac-01")
+            }
+            if dest.contains("complete") {
+                model.workspaces[0] = Workspace(name:"2026", blocks:100, done:100, errors:0, running:0, device:"mac-01")
+                model.phase = .done
+                model.lastRunWorkspace = model.selected
+                model.message = "完成 8 块"
+            }
             model.mode = dest.contains("fixed") ? .fixed : (dest.contains("current") ? .current : .continuous)
             if model.mode == .fixed { model.batches = "8" }
             if dest.contains("timed") {
@@ -1147,7 +1376,7 @@ private struct Panel: View {
                 model.phase = .finishing
                 model.message = "已停止领取，正在提交在途结果。"
             }
-            if dest.contains("offline") || setupOnly {
+            if dest.contains("offline") || (setupOnly && !dest.contains("connected")) {
                 model.workspaces = []
                 model.connectionError = "请先导入管理员发放的接入文件。"
                 model.phase = .missing
@@ -1157,9 +1386,46 @@ private struct Panel: View {
                 model.phase = .error
                 model.message = "服务器未确认提交，请核对进度和日志。"
             }
+            if dest.contains("partial") {
+                model.incompleteRun = true
+                model.lastRunWorkspace = model.selected
+                model.phase = .done
+                model.message = "完成 7 块，未完成 1 块，回队 1 次"
+            }
+            if dest.contains("stopped") {
+                model.active = false
+                model.phase = .stopped
+                model.lastRunWorkspace = model.selected
+                model.message = "完成 8 块"
+            }
+            if dest.contains("longtext") {
+                model.phase = .error
+                model.lastRunWorkspace = model.selected
+                model.message = "服务器未确认提交，请核对进度和日志。完成 12,554 块，未完成 17 块，回队 66 次"
+            }
+            if dest.contains("recovery") {
+                model.recoveryNote = "待提交结果尚未确认，已保留。请检查网络、设备授权和日志。"
+            }
+            if dest.contains("quota") {
+                model.phase = .quota
+                model.lastRunWorkspace = model.selected
+                model.message = "额度恢复后点「开始标注」。完成 7 块，未完成 1 块"
+            }
+            if dest.contains("importerror") {
+                model.setupFailed = true
+                model.setupMessage = "文件与本机公钥不匹配，请选择管理员为这台 Mac 签发的接入文件。"
+            }
+            if dest.contains("copied") {
+                model.copiedKey = true
+                model.setupMessage = "请将整行公钥私下发给管理员，获取接入文件。"
+            }
+            if dest.contains("auth") {
+                model.connectionError = "设备授权失效，请联系管理员重新签发接入文件。"
+            }
+            if dest.contains("badcount") { model.batches = "0" }
             if dest.contains("invalid") { model.workers = "0" }
             if dest.contains("update") {
-                model.pendingUpdate = UpdatePlan(current:"2.1.0",latest:"2.1.1",ticket:"demo",notes:"",app:true)
+                model.pendingUpdate = UpdatePlan(current:"2.1.1",latest:"2.1.2",ticket:"demo",notes:"",app:true)
             }
             window.appearance = NSAppearance(named: dest.contains("dark") ? .darkAqua : .aqua)
             if setupOnly { window.setContentSize(host.fittingSize) }

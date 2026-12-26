@@ -165,14 +165,19 @@ def stop_rules(db,port):
             wait_until(lambda:state(c).get("phase")=="cooldown")
             initial=state(c)["issued"]
             assert 2<=initial<=3,initial
+            # The second failure starts cooldown while a third CLI may still be
+            # starting. Keep its input unchanged until every initial ticket settles.
+            wait_until(lambda:state(c)["requeued"]==initial)
+            assert state(c)["issued"]==initial
             c.mode("slow")
             wait_until(lambda:state(c).get("phase")=="probe")
             assert state(c)["issued"]==initial+1 and state(c)["probe"]==1
+            wait_until(lambda:len(list(c.local.glob("started-*")))==initial+1)
             assert scalar(db,"SELECT count(*) FROM tasks WHERE ws=%s AND state='running'",c.ws)==1
             c.mode("normal")
-            out=finished(proc,1)  # Fixed budget, two first failures remain queued.
+            out=finished(proc,1)  # Fixed budget, initial failures remain queued.
         assert "恢复原并行数" in out and state(c)["issued"]==10,out
-        assert state(c)["completed"]==10-initial and not state(c)["probe"]
+        assert state(c)["completed"]==10-initial and not state(c)["probe"],(initial,state(c),out)
         no_papers(c)
     with workspaces(db,port,1,6) as (c,names):
         c.mode("rate")

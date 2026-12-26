@@ -19,13 +19,38 @@ scenario = r'''
                 model.refresh()
                 if !model.busy && !model.fetching && !model.configuring && check() { return }
             }
-            fatalError(model.summary + " — " + model.phase.rawValue + " " + model.connectionError + " " + model.setupMessage)
+            fatalError(model.taskFeedback.detail + " — " + model.phase.rawValue + " " + model.connectionError + " " + model.setupMessage)
         }
         try await waitFor { !model.connected }
         precondition(!model.canStart && model.connectionTitle == "未连接" && model.automatic)
+        precondition(model.taskFeedback.tone == .gray && model.setupFeedback.tone == .white)
+        precondition(Set(Phase.allCases.map(\.tone)) == Set(Signal.allCases))
+        for phase in Phase.allCases {
+            precondition(NSImage(systemSymbolName:phase.symbol, accessibilityDescription:nil) != nil)
+        }
+        model.openSetup()
+        model.setupMessage = "复制成功"
+        model.copiedKey = true
+        precondition(model.setupFeedback.tone == .green && model.setupFeedback.title.contains("复制"))
+        model.openSetup()
+        precondition(!model.copiedKey && model.setupMessage.isEmpty)
+        model.deviceAction("import", path:root.appendingPathComponent("missing.json").path)
+        try await waitFor {model.setupFailed}
+        precondition(model.setupFeedback.tone == .red && !model.canStart)
+        model.openSetup()
+        precondition(!model.setupFailed && model.setupFeedback.tone == .white)
+        model.showSetup = false
         model.deviceAction("import", path:root.appendingPathComponent("fixture.json").path)
         try await waitFor { model.connected }
         precondition(model.current?.blocks==4 && model.current?.done==0 && model.canStart)
+        precondition(model.taskFeedback.tone == .white && model.setupFeedback.tone == .green)
+        model.notice = "无法启动"
+        precondition(model.taskFeedback.tone == .red && model.taskFeedback.title == "启动失败")
+        model.notice = ""
+        model.recoveryNote = "结果待确认"
+        precondition(model.taskFeedback.tone == .yellow && model.taskFeedback.detail == model.recoveryNote)
+        model.recoveryNote = ""
+        print("PASS  五种提示色与状态图标、未连接、复制公钥、导入失败与恢复、待确认结果")
         precondition(model.connectionTitle.contains("已连接") && model.connectionTitle.contains("test-0"))
         let first = model.selected
         let second = model.workspaces.first(where: { $0.name != first })!.name
@@ -38,20 +63,22 @@ scenario = r'''
         model.discover()
         try await waitFor { model.connected }
         model.workers = "0"
-        precondition(!model.canStart && model.summary.contains("并行"))
+        precondition(!model.canStart && model.taskFeedback.detail.contains("并行"))
+        precondition(model.taskFeedback.tone == .red && model.taskFeedback.title == "检查设置")
         model.workers = "4"
         model.mode = .fixed
         model.batches = "2"
-        precondition(model.summary.contains("2 块") && model.canStart)
+        precondition(model.taskFeedback.detail.contains("2 块") && model.canStart)
         model.batches = "5"
-        precondition(model.canStart && model.summary.contains("5 块") && model.arguments(start:true)!.suffix(2)==["--blocks","5"])
+        precondition(model.canStart && model.taskFeedback.detail.contains("5 块") && model.arguments(start:true)!.suffix(2)==["--blocks","5"])
         model.mode = .timed
         model.batches = "0"
         model.deadline = Date().addingTimeInterval(-90)
         precondition(!model.canStart && model.validation!.contains("截止时间") && model.arguments(start:true)==nil)
+        precondition(model.taskFeedback.tone == .red && model.taskFeedback.detail == model.validation)
         let target = (Int(Date().timeIntervalSince1970)/60+90)*60
         model.deadline = Date(timeIntervalSince1970:Double(target+59))
-        precondition(model.canStart && model.summary.contains("本机时间") && model.scopeDescription.contains("跨工作区"))
+        precondition(model.canStart && model.taskFeedback.detail.contains("本机时间") && model.scopeDescription.contains("跨工作区"))
         let timed = model.arguments(start:true)!
         precondition(timed.suffix(2)==["--deadline",String(target)] && !timed.contains("--blocks") && !timed.contains("--current-only"))
         model.remember()
@@ -66,14 +93,14 @@ scenario = r'''
         precondition(Controller(root,defaults:preferences,load:false).mode == .current)
         model.batches = "5"
         model.mode = .continuous
-        precondition(model.summary.contains("队尾") && !model.arguments(start:true)!.contains("--blocks") && !model.arguments(start:true)!.contains("--current-only"))
+        precondition(model.taskFeedback.detail.contains("队尾") && !model.arguments(start:true)!.contains("--blocks") && !model.arguments(start:true)!.contains("--current-only"))
         print("PASS  未连接禁止领取、导入凭证、已连接、跨区重新核验、块数校验")
-        let update = UpdatePlan(current:"2.0.0",latest:"2.1.0",ticket:"test",notes:"更新内容",app:true)
+        let update = UpdatePlan(current:"2.1.0",latest:"2.1.1",ticket:"test",notes:"更新内容",app:true)
         model.presentUpdate(update)
         precondition(model.updateDialog?.plan?.ticket=="test" && model.updateDialog!.text.contains("更新内容"))
         model.updateDialog = nil
         precondition(!model.installing && model.canStart)
-        model.presentUpdate(UpdatePlan(current:"2.0.0",latest:"2.0.0",ticket:"same",notes:"",app:false))
+        model.presentUpdate(UpdatePlan(current:"2.1.0",latest:"2.1.0",ticket:"same",notes:"",app:false))
         precondition(model.updateDialog?.plan==nil && model.updateDialog!.title.contains("最新"))
         model.updateDialog = nil
         model.automatic=false
@@ -85,16 +112,20 @@ scenario = r'''
         try Data("slow".utf8).write(to:root.appendingPathComponent(".local/mode"))
         model.act(start:true)
         try await waitFor {model.active && model.message.contains("已领 1 块")}
+        precondition(model.taskFeedback.tone == .green && model.taskFeedback.detail == model.message)
+        precondition(model.setupFeedback.tone == .gray && model.frozen)
         model.presentUpdate(update,background:true)
         model.tick()
-        precondition(model.pendingUpdate?.latest=="2.1.0" && !model.installing && model.active && model.updateDialog==nil)
+        precondition(model.pendingUpdate?.latest=="2.1.1" && !model.installing && model.active && model.updateDialog==nil)
         model.installUpdate(update)
         precondition(!model.installing && model.updateDialog?.plan==nil)
         model.updateDialog=nil
         model.act(start:false)
         try await waitFor {model.phase == .finishing}
         precondition(model.message.contains("停止领取") && !model.idleForUpdate)
+        precondition(model.taskFeedback.tone == .yellow)
         try await waitFor {model.phase == .stopped}
+        precondition(model.taskFeedback.tone == .gray)
         precondition(model.pendingUpdate != nil && model.idleForUpdate)
         model.automatic=false
         precondition(model.pendingUpdate==nil)
@@ -124,7 +155,11 @@ scenario = r'''
         try JSONSerialization.data(withJSONObject:timedState).write(to:stateFile)
         model.refresh()
         try await waitFor {model.timedEnd}
-        precondition(!model.canStart && model.summary.contains("完成 1 块"))
+        precondition(!model.canStart && model.taskFeedback.detail.contains("完成 1 块"))
+        precondition(model.taskFeedback.tone == .green && model.taskFeedback.detail.contains("调整时间"))
+        model.workers = "0"
+        precondition(model.taskFeedback.tone == .red && model.taskFeedback.detail.contains("并行"))
+        model.workers = "1"
         model.deadline=Date().addingTimeInterval(7200)
         model.refresh()
         precondition(model.phase == .ready && model.canStart && !model.timedEnd)
@@ -132,7 +167,7 @@ scenario = r'''
         try JSONSerialization.data(withJSONObject:fakeInfo).write(to:infoFile)
         try JSONSerialization.data(withJSONObject:fakeState).write(to:stateFile)
         model.refresh()
-        precondition(model.phase == .waiting && !model.connected && !model.canStart && model.summary.contains("5 分钟"))
+        precondition(model.phase == .waiting && !model.connected && !model.canStart && model.taskFeedback.detail.contains("5 分钟"))
         for (phase, expected, text) in [
             ("offline",Phase.waiting,"联网后自动"),
             ("cooldown",Phase.cooldown,"1 个 Agent"),
@@ -146,7 +181,8 @@ scenario = r'''
             temporary["probe"] = 2
             try JSONSerialization.data(withJSONObject:temporary).write(to:stateFile)
             model.refresh()
-            precondition(model.phase == expected && model.summary.contains(text))
+            precondition(model.phase == expected && model.taskFeedback.detail.contains(text))
+            precondition(model.taskFeedback.tone == .yellow && model.taskFeedback.title == expected.rawValue)
             precondition(!model.canStart && !model.idleForUpdate)
         }
         print("PASS  长断网、冷却倒计时、模型服务恢复、补交、单 Agent 试领和回看")
@@ -165,15 +201,25 @@ scenario = r'''
         try JSONSerialization.data(withJSONObject:paused).write(to:stateFile)
         model.refresh()
         try await waitFor {model.phase == .error}
-        precondition(model.summary.contains("超时"))
+        precondition(model.taskFeedback.detail.contains("超时"))
         for (reason, message) in [("quota","额度用尽"),("circuit_open","3 次试领"),
                                     ("storage","磁盘空间"),("configuration","模型权限"),("access","设备授权")] {
             paused["reason"] = reason
             try JSONSerialization.data(withJSONObject:paused).write(to:stateFile)
             model.refresh()
-            precondition(!model.active && model.summary.contains(message))
+            precondition(!model.active && (model.taskFeedback.title + model.taskFeedback.detail).contains(message))
+            precondition(model.taskFeedback.tone == .red)
         }
         let cred = local.appendingPathComponent("database.json")
+        paused["reason"] = "limit"
+        for (failed, requeued, tone) in [(1,0,Signal.yellow), (0,1,Signal.yellow), (0,0,Signal.green)] {
+            paused["failed"] = failed
+            paused["requeued"] = requeued
+            try JSONSerialization.data(withJSONObject:paused).write(to:stateFile)
+            model.refresh()
+            precondition(model.phase == .done && model.taskFeedback.tone == tone)
+        }
+        print("PASS  在途收尾与恢复提示、过期输入和本轮未完成或回队提示")
         try FileManager.default.moveItem(at:cred,to:local.appendingPathComponent("removed"))
         model.discover()
         try await waitFor {!model.connected}
