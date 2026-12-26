@@ -75,7 +75,9 @@ def status(stop=False):
         if running and not flag.exists() and state.exists():
             current = json.loads(state.read_bytes())
             if current.get("pid") == info["pid"] and current["phase"] == "waiting":
-                phase = "等待网络"
+                phase = "等待同步"
+            if current.get("pid") == info["pid"] and current["phase"] == "maintenance":
+                phase = "整理本机缓存"
         print(f"{phase}　设备 {info['device']}　并发 {info['workers']}")
         if running and flag.exists():
             print("不再补领，等待已领取任务结束。")

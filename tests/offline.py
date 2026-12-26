@@ -339,7 +339,9 @@ def test(wd):
     assert s["totals"]["done"]==dict(batches=8,papers=4000)
     for local,device in [(a,"A"),(b,"B")]:
         assigned={n for n,t in s["tasks"].items() if t.get("device")==device}
-        assert len(assigned)==4 and cached(local)==assigned and cached(local,"results")==assigned
+        assert len(assigned)==4 and not cached(local) and not cached(local,"results")
+        assert not list((local/".local").glob("*/ticket.json"))
+        assert {p.read_text() for p in (local/".local").glob("started-*")} == assigned
     assert not invoke(a,"git","status","--porcelain")
     assert "4,001 / 5,305" in show("monitor/progress.svg")
     assert "4,000 / 5,304" in show("monitor/workspaces/2026/progress.svg")

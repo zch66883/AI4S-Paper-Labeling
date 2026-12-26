@@ -48,6 +48,17 @@ def test_errors(wd):
         assert json.loads(log.read_text().splitlines()[-1])["event"] == "failed"
         with patch("sync.time.monotonic", return_value=1.0):
             assert exercise("fetch", [conflict], until=1.1) == (1, 1, [])
+        mismatch = (b"fatal: You are attempting to fetch deadbeef, which is in the commit graph file "
+                    b"but not in the object database.\nfatal: could not fetch 123 from promisor remote")
+        for cmd in ("fetch", "cat-file"):
+            assert exercise(cmd, [mismatch] * 5)[:2] == (0, 6)
+            assert exercise(cmd, [mismatch] * 6)[:2] == (1, 6)
+            assert exercise(cmd, [b"permission denied " + mismatch])[:2] == (1, 1)
+            with patch("sync.time.monotonic", return_value=1.0):
+                assert exercise(cmd, [mismatch], until=1.2) == (1, 1, [])
+        assert exercise("push", [mismatch])[:2] == (1, 1)
+        assert exercise("cat-file", [b"fatal: corrupt loose object"])[:2] == (1, 1)
+        assert b'object_race' in log.read_bytes() and b'deadbeef' not in log.read_bytes()
         for error in (b"permission denied\n" + conflict, b"authentication failed", b"error: 403",
                       b"error: cannot lock ref 'refs/remotes/origin/main': reference broken",
                       b"fatal: bad object", b"fatal: Unable to create 'index.lock': File exists."):
@@ -92,9 +103,9 @@ def test_clone(client, origin):
 
         # Hold a real Git transaction open against the worker's private ref for one attempt.
         tip = advance(origin)
-        with subprocess.Popen(["git", "update-ref", "--stdin"], cwd=client, env=ENV,
+        with subprocess.Popen(["git", "update-ref", "--stdin"], cwd=client, env={**ENV,**worker.env},
                               text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
-            current = invoke(client, "git", "rev-parse", worker.ref).strip()
+            current = worker.git("rev-parse", worker.ref).stdout.decode().strip()
             holder.stdin.write(f"start\nverify {worker.ref} {current}\nprepare\n")
             holder.stdin.flush()
             assert holder.stdout.readline().strip() == "start: ok"
@@ -115,7 +126,7 @@ def test_clone(client, origin):
         assert [r["event"] for r in rows] == ["retry", "recovered"]
         assert rows[0]["detail"] == "private_ref"
         print("PASS  真实 Git 临时引用锁竞争，持锁方释放后拉取成功", flush=True)
-    assert not invoke(client, "git", "for-each-ref", "refs/ai4s/")
+    assert not invoke(client, "git", "--git-dir=.local/metadata-v1.git", "for-each-ref", "refs/ai4s/")
 
 
 def test_scheduler(client, origin):

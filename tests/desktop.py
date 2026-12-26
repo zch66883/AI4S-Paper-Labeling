@@ -92,10 +92,25 @@ scenario = r'''
         precondition(!model.installing && model.updateDialog?.plan == nil)
         model.updateDialog = nil
         print("PASS  任务运行时可检查版本，拒绝安装")
+        var paused = fakeState
+        paused["phase"] = "maintenance"
+        try JSONSerialization.data(withJSONObject:paused).write(to:stateFile)
+        model.refresh()
+        precondition(model.active && !model.canStart && model.summary.contains("整理本机缓存"))
+        var inactive = fakeInfo
+        inactive["pid"] = 0
+        paused["pid"] = 0
+        paused["phase"] = "finished"
+        paused["reason"] = "sync_error"
+        try JSONSerialization.data(withJSONObject:inactive).write(to:infoFile)
+        try JSONSerialization.data(withJSONObject:paused).write(to:stateFile)
+        model.refresh()
+        precondition(model.phase == .error && model.summary.contains("同步失败"))
+        print("PASS  空闲整理期间禁止重复启动，同步失败提示运行异常")
         try oldInfo.write(to:infoFile)
         try oldState.write(to:stateFile)
         try await waitFor { model.phase == .stopped }
-        print("PASS  等待网络期间显示五分钟提示，禁止重复启动")
+        print("PASS  等待同步期间显示五分钟提示，禁止重复启动")
         let config = root.appendingPathComponent(".git/config")
         try FileManager.default.moveItem(at: config, to: root.appendingPathComponent(".git/test-config"))
         model.discover()

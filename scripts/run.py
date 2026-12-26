@@ -23,6 +23,7 @@ from validate import annotate, inputs
 LOCAL = ROOT / ".local"
 LOCK = LOCAL / "scheduler.lock"
 INFO = LOCAL / "scheduler.json"
+MAINTENANCE_CHECK = 3600
 
 
 def acquire(handle):
@@ -196,6 +197,26 @@ def session(exe, ticket, repo, raw, abort):
     return rep
 
 
+def cleanup_receipts(ticket, workspace):
+    """Only remove known files of a confirmed, locally created success."""
+    claim = ticket["claim"]
+    folder = LOCAL / claim
+    try:
+        if not re.fullmatch("[a-f0-9]{32}", claim) or folder.is_symlink():
+            return False
+        record = folder / "ticket.json"
+        if record.is_symlink() or json.loads(record.read_bytes()) != dict(workspace=workspace, **ticket):
+            return False
+        for attempt in (1, 2):
+            for name in ("answer-{}.jsonl", "events-{}.jsonl", "stderr-{}.log"):
+                (folder / name.format(attempt)).unlink(missing_ok=True)
+        record.unlink()
+        folder.rmdir()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def schedule(repo, args, exe):
     stop = LOCAL / ("STOP-" + args.device)
     abort = Abort(args.owner_pid)
@@ -217,14 +238,16 @@ def schedule(repo, args, exe):
             completed=completed, failed=failed, reason=reason)))
 
     next_beat = time.monotonic() + HEARTBEAT
+    next_check = time.monotonic() + MAINTENANCE_CHECK
+    draining_cache = False
 
     def network_state(waiting):
         nonlocal next_beat
         if waiting:
-            print("GitHub 连接中断，暂停领取，最多等待 5 分钟。", flush=True)
+            print("同步中断，暂停领取，最多等待 5 分钟。", flush=True)
             update("waiting")
         else:
-            print("GitHub 连接已恢复，继续调度。", flush=True)
+            print("同步连接已恢复，继续调度。", flush=True)
             next_beat = 0  # Renew outstanding valid claims before the next refill.
             update("draining" if blocked() else "running")
 
@@ -272,6 +295,23 @@ def schedule(repo, args, exe):
                 slots = args.workers - len(pending)
                 if args.blocks is not None:
                     slots = min(slots, args.blocks-issued)
+                if not blocked() and not exhausted and slots > 0 and time.monotonic() >= next_check:
+                    # Long runs get an idle window. Finish and renew all current
+                    # claims first, never hold a lease over maintenance.
+                    if not draining_cache:
+                        try:
+                            draining_cache = repo.cache.due()
+                        except OSError:
+                            draining_cache = False
+                    if draining_cache and pending:
+                        slots = 0
+                    else:
+                        if draining_cache:
+                            update("maintenance")
+                            repo.maintain()
+                            update("running")
+                            draining_cache = False
+                        next_check = time.monotonic() + MAINTENANCE_CHECK
                 if not blocked() and not exhausted and slots > 0:
                     tickets = reserve(repo, args.device, slots, cancelled=blocked, eligible=eligible,
                                       replacement=replacement)
@@ -285,6 +325,7 @@ def schedule(repo, args, exe):
                             print(f"{repo.name}/{b}  已领取 {t['count']} 篇", flush=True)
                             pending[pool.submit(execute, t, raw)] = t
                             issued += 1
+                        del blocks, raw
                         unconfirmed = []
                         update("running")
                 if not pending:
@@ -303,6 +344,8 @@ def schedule(repo, args, exe):
                     print(f"{repo.name}/{b}  {status}  {abort() or report.get('error','')}", flush=True)
                     if status == "done":
                         completed += 1
+                        if not cleanup_receipts(report["ticket"], repo.name):
+                            print(f"{repo.name}/{b}  已提交，请检查本机回执目录", flush=True)
                     else:
                         failed += 1
                         if report.get("error") and not report.get("batch_only"):
@@ -310,6 +353,7 @@ def schedule(repo, args, exe):
                             reason = "error"
                 settled = {r["ticket"]["claim"] for r in reports}
                 pending = {f:t for f,t in pending.items() if t["claim"] not in settled}
+                del reports, report, ready
                 update("draining" if blocked() else "running")
         except (NetworkTimeout, NetworkError) as exc:
             # No second wait or late replay after the recovery window. The
@@ -328,6 +372,9 @@ def schedule(repo, args, exe):
                     finish(repo, [dict(ticket=t) for t in unsettled.values()], abort)
                 except Exception:
                     pass
+            reason = abort()
+            failed += len(pending)
+            update("finished")
             raise
     if abort():
         reason = "quota" if abort() == "quota_exhausted" else abort()

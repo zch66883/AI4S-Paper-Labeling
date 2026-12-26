@@ -50,7 +50,7 @@ private func projectRoot() -> URL? {
 }
 
 private enum Phase: String {
-    case ready = "待启动", running = "运行中", waiting = "等待网络", finishing = "正在停止", stopped = "已停止"
+    case ready = "待启动", running = "运行中", waiting = "等待同步", finishing = "正在停止", stopped = "已停止"
     case done = "已结束", quota = "额度用尽", error = "运行异常", missing = "未连接"
     var tint: Color {
         switch self {
@@ -134,7 +134,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var fetching = false
     @Published var connectionError = ""
     private var lastQuery = Date.distantPast
-    private var lastRunWorkspace: String?
+    fileprivate var lastRunWorkspace: String?
     var frozen: Bool { busy || active || installing }
     var current: Workspace? { workspaces.first { $0.name == selected } }
     var connected: Bool { current != nil && connectionError.isEmpty }
@@ -315,14 +315,16 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                 message = "完成已领取的块后停止。请保持窗口打开。"
             } else if state?.phase == "waiting" {
                 phase = .waiting
-                message = "已暂停领取，网络恢复后继续。最多等待 5 分钟。"
+                message = "已暂停领取，同步恢复后继续。最多等待 5 分钟。"
+            } else if state?.phase == "maintenance" {
+                message = "正在整理本机缓存，完成后继续领取。"
             } else if let s = state, s.issued > 0 {
                 message = "\(info.workspace) · 已领 \(s.issued) 块，完成 \(s.completed) 块"
                     + (s.failed > 0 ? "，异常 \(s.failed) 块" : "")
             } else { message = "正在领取任务…" }
         } else if state?.phase == "finished" && state?.reason == "network_timeout" && selected == info.workspace {
             phase = .error
-            message = "连接 GitHub 超时，已停止。请刷新进度。"
+            message = "同步超时，已停止。请刷新进度。"
         } else if !connected || selected != info.workspace {
             phase = connected ? .ready : .missing
             message = ""
@@ -330,6 +332,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             let counts = "完成 \(s.completed) 块" + (s.failed > 0 ? "，异常 \(s.failed) 块" : "")
             switch s.reason {
             case "quota": phase = .quota; message = counts
+            case "sync_error": phase = .error; message = "同步失败，请查看本机日志。" + counts
             case "error": phase = .error; message = "会话失败，已停止领取。" + counts
             case "app_closed", "interrupted": phase = .stopped; message = "任务中断。" + counts
             case "stopped": phase = .stopped; message = counts
@@ -798,7 +801,7 @@ private struct Panel: View {
             }
             if dest.contains("wait") {
                 model.phase = .waiting
-                model.message = "已暂停领取，网络恢复后继续。最多等待 5 分钟。"
+                model.message = "已暂停领取，同步恢复后继续。最多等待 5 分钟。"
             }
             if dest.contains("stop") {
                 model.active = true
@@ -809,6 +812,16 @@ private struct Panel: View {
                 model.workspaces = []
                 model.connectionError = "无法连接 GitHub，请检查网络后刷新。"
                 model.phase = .missing
+            }
+            if dest.contains("maintenance") {
+                model.active = true
+                model.phase = .running
+                model.message = "正在整理本机缓存，完成后继续领取。"
+            }
+            if dest.contains("syncerror") {
+                model.lastRunWorkspace = model.selected
+                model.phase = .error
+                model.message = "同步失败，请查看本机日志。完成 3 块，异常 2 块"
             }
             if dest.contains("invalid") { model.workers = "0" }
             window.appearance = NSAppearance(named: dest.contains("dark") ? .darkAqua : .aqua)

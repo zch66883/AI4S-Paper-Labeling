@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cache import Metadata
 from common import ROOT, manifest, require, result_path, state_path, workspace
 from monitor import board, inspect
 
@@ -24,7 +25,7 @@ TRANSIENT = (b"ssl_error_syscall", b"connection reset", b"early eof", b"unexpect
              b"empty reply from server", b"remote end hung up unexpectedly", b"unexpected eof",
              b"connection refused", b"recv failure", b"couldn't connect to server")
 RECOVERY_SECONDS = 300
-REF_RETRIES = 5
+READ_RETRIES = 5
 # A compare-and-swap mismatch or a competing .lock file on a local fetch
 # destination. Exclude broken refs, directory/file collisions and unrelated locks.
 REF_RACE = re.compile(
@@ -37,7 +38,7 @@ DENIED = (b"authentication failed", b"permission denied", b"error: 401", b"error
 
 
 class NetworkError(RuntimeError):
-    """A retryable transport failure, distinct from permissions and repository errors."""
+    """A recoverable read or transport interruption, distinct from permissions errors."""
 
 
 class NetworkTimeout(RuntimeError):
@@ -53,6 +54,8 @@ def failure(stderr):
     for marker in TRANSIENT:
         if marker in text:
             return "network", marker.decode().strip()
+    if b"commit graph file but not in the object database" in text:
+        return "object_race", "commit graph mismatch"
     race = REF_RACE.search(text)
     if race:
         return "ref_conflict", "origin/main" if race[1].endswith(b"/main") else "private_ref"
@@ -86,21 +89,28 @@ def sync_log(source, command, event, attempt, code=None, category=None, detail=N
 
 def git(*args, data=None, env=None, check=True, until=None, source="git"):
     e = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    # Never borrow the launcher's object store, alternate repositories or index.
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+        e.pop(key, None)
     if env:
         e.update(env)
+    # Also cover lazy fetch subprocesses and commands other than explicit fetch.
+    opts = ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "gc.autoDetach=false",
+            "-c", "maintenance.autoDetach=false", "-c", "push.followTags=false"]
     # Only retry reads. Repo.change verifies the remote history after an uncertain push.
     cmd = args[0]
     reading = cmd in ("fetch", "cat-file")
     deadline = min(time.monotonic() + 150, until if until is not None else float("inf"))
-    ref_retries = net_retries = 0
+    read_retries = net_retries = 0
     while True:
-        attempt = 1 + ref_retries + net_retries
+        attempt = 1 + read_retries + net_retries
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             sync_log(source, cmd, "failed", attempt, category="timeout", detail="deadline")
-            raise NetworkTimeout("等待 GitHub 恢复超时")
+            raise NetworkTimeout("等待同步恢复超时")
         try:
-            p = subprocess.run(["git", *args], cwd=ROOT, env=e, input=data, capture_output=True,
+            p = subprocess.run(["git", *opts, *args], cwd=ROOT, env=e, input=data, capture_output=True,
                                timeout=remaining)
         except subprocess.TimeoutExpired as exc:
             sync_log(source, cmd, "failed", attempt, category="timeout", detail="git timeout")
@@ -114,9 +124,10 @@ def git(*args, data=None, env=None, check=True, until=None, source="git"):
 
         category, detail = failure(p.stderr)
         delay = None
-        if cmd == "fetch" and category == "ref_conflict" and ref_retries < REF_RETRIES:
-            delay = random.uniform(.4, .6) * (2 ** ref_retries)
-            ref_retries += 1
+        if ((cmd == "fetch" and category == "ref_conflict") or
+                (reading and category == "object_race")) and read_retries < READ_RETRIES:
+            delay = random.uniform(.4, .6) * (2 ** read_retries)
+            read_retries += 1
         elif reading and category == "network" and net_retries < 2:
             net_retries += 1
             delay = net_retries
@@ -130,8 +141,8 @@ def git(*args, data=None, env=None, check=True, until=None, source="git"):
             sync_log(source, cmd, "failed", attempt, p.returncode, category, detail)
         if not check:
             return p
-        if reading and category == "network":
-            raise NetworkError("GitHub 暂时无法连接")
+        if reading and category in ("network", "object_race"):
+            raise NetworkError("本地对象读取冲突" if category == "object_race" else "GitHub 暂时无法连接")
         hint = {"ref_conflict": "本地 Git 引用冲突，请稍后重试",
                 "access": "请检查仓库、访问权限和证书"}.get(category, "请检查仓库和本机同步日志")
         raise RuntimeError(f"git {cmd} 失败 ({p.returncode})，{hint}")
@@ -154,20 +165,9 @@ class Remote:
         push = git("remote", "get-url", "--push", "--all", "origin").stdout.splitlines()
         require(len(fetch) == 1 and fetch == push, "origin 必须指向唯一且相同的读写仓库")
         self.algo = git("rev-parse", "--show-object-format").stdout.decode().strip()
-        self.env = {}
-        # Full checkouts use an isolated blobless cache. Do not turn a user's
-        # ordinary Git repository into a partial clone or fetch its full data.
-        partial = git("config", "--get", "remote.origin.partialclonefilter", check=False)
-        if partial.stdout.strip() != b"blob:none":
-            cache = ROOT / ".local" / "catalog.git"
-            if not (cache / "HEAD").exists():
-                git("init", "--bare", "--quiet", "--object-format="+self.algo, str(cache))
-            self.env = dict(GIT_DIR=str(cache),
-                            GIT_ALTERNATE_OBJECT_DIRECTORIES=str(ROOT / ".git" / "objects"),
-                            GIT_CONFIG_COUNT="3", GIT_CONFIG_KEY_0="remote.origin.url",
-                            GIT_CONFIG_VALUE_0=fetch[0].decode(), GIT_CONFIG_KEY_1="remote.origin.promisor",
-                            GIT_CONFIG_VALUE_1="true", GIT_CONFIG_KEY_2="remote.origin.partialclonefilter",
-                            GIT_CONFIG_VALUE_2="blob:none")
+        self.cache = Metadata(ROOT, self.algo, fetch[0].decode())
+        self.env = self.cache.env
+        self.tip = None
         self.last_sent = 0.
         self.deadline = None
 
@@ -177,23 +177,53 @@ class Remote:
         return git(*args, env={**self.env, **(env or {})}, source=self.source, **kw)
 
     def __enter__(self):
+        self.cache.open(git)
         return self
 
+    def maintain(self):
+        try:
+            return self.cache.idle(self.git, self.tip)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            sync_log(self.source, "gc", "failed", 1, category="maintenance", detail="idle maintenance")
+            return False
+
     def __exit__(self, *exc):
-        self.git("update-ref", "-d", self.ref, check=False)
+        try:
+            self.git("update-ref", "-d", self.ref, check=False)
+            self.maintain()
+        finally:
+            self.cache.close()
 
     def fetch(self):
         # An explicit destination alone still lets remote.origin.fetch update
         # origin/main. A dashboard and scheduler in one clone must not share it.
-        self.git("fetch", "--filter=blob:none", "--quiet", "--no-recurse-submodules",
+        self.git("fetch", "--no-auto-maintenance", "--filter=blob:none", "--quiet", "--no-recurse-submodules",
                  "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", f"{MAIN}:{self.ref}")
-        return self.git("rev-parse", self.ref).stdout.decode().strip()
+        self.tip = self.git("rev-parse", self.ref).stdout.decode().strip()
+        return self.tip
 
     def directories(self, base):
         raw = self.git("ls-tree", "-dz", "--name-only", base + ":data").stdout
         return [workspace(item.decode()) for item in raw.split(b"\0") if item and not item.startswith(b".")]
 
     def read(self, base, path):
+        if path.startswith("results/") or (path.startswith("data/") and path.endswith(".jsonl")):
+            # Resolve the exact object in the verified tree. Never fault a paper
+            # or a result into either long-lived Git object store.
+            entry = self.git("ls-tree", "-z", base, "--", path).stdout
+            info, _, filename = entry.partition(b"\t")
+            require(filename == path.encode() + b"\0" and info.startswith(b"100644 blob "),
+                    "远端数据文件不存在或类型异常")
+            oid = info.split()[-1].decode()
+            with tempfile.TemporaryDirectory() as td:
+                git("init", "--bare", "--quiet", "--object-format="+self.algo, td)
+                isolated = {"GIT_DIR": td, "GIT_NO_LAZY_FETCH": "1"}
+                self.git("fetch", "--no-auto-maintenance", "--filter=blob:none", "--quiet",
+                         "--no-recurse-submodules", "--no-tags", "--no-write-fetch-head",
+                         "--refmap=", "origin", oid, env=isolated)
+                data = self.git("cat-file", "blob", oid, env=isolated).stdout
+                require(blob(data, self.algo) == oid, "下载对象与指定提交不符")
+                return data
         return self.git("cat-file", "blob", f"{base}:{path}").stdout
 
     def summaries(self, base, skip=None):
@@ -254,7 +284,7 @@ class Repo(Remote):
                             raise
                         time.sleep(min(.2, max(0, wake - time.monotonic())))
                     if time.monotonic() >= self.deadline:
-                        raise NetworkTimeout("GitHub 持续无法连接，已停止调度") from None
+                        raise NetworkTimeout("同步持续失败，已停止调度") from None
                     delay = min(20, delay * 2)
                 else:
                     if waiting:
@@ -267,7 +297,8 @@ class Repo(Remote):
         super().__init__()
         self.name = workspace(name)
         self.m = None
-        self.head = git("rev-parse", "HEAD").stdout.decode().strip()
+        self.inputs = git("ls-tree", "-z", "HEAD", "--", *INPUTS).stdout
+        self.outbox = {}
         require(not git("diff", "--quiet", "HEAD", "--", *INPUTS, check=False).returncode
                 and not git("ls-files", "--others", "--exclude-standard", "--", *INPUTS).stdout,
                 "本地有未提交的配置、规则或脚本变更")
@@ -278,8 +309,8 @@ class Repo(Remote):
 
     def snapshot(self, base=None):
         base = base or self.fetch()
-        require(self.git("diff", "--quiet", self.head, base, "--", *INPUTS,
-                    check=False).returncode == 0, "远端脚本或输入已变更，请先同步 main")
+        require(self.git("ls-tree", "-z", base, "--", *INPUTS).stdout == self.inputs,
+                "远端脚本或输入已变更，请先同步 main")
         m = manifest(self.name, self.read(base, f"data/{self.name}/manifest.json"))
         require(self.m is None or self.m == m, "当前工作区分块清单已变更")
         self.m = m
@@ -311,19 +342,19 @@ class Repo(Remote):
     def commit(self, base, files, title):
         # Workspace names are single path components without tabs or newlines.
         with tempfile.TemporaryDirectory() as td:
-            env = {"GIT_INDEX_FILE": str(Path(td) / "index")}
+            env = {**self.outbox, "GIT_INDEX_FILE": str(Path(td) / "index")}
             self.git("read-tree", base, env=env)
             changes = bytearray()
             for path, data in files.items():
                 if data is None:
                     line = f"0 {'0'*len(base)}\t{path}\n"
                 else:
-                    obj = self.git("hash-object", "-w", "--stdin", data=data).stdout.decode().strip()
+                    obj = self.git("hash-object", "-w", "--stdin", data=data, env=env).stdout.decode().strip()
                     line = f"100644 {obj}\t{path}\n"
                 changes.extend(line.encode())
             self.git("update-index", "--index-info", data=bytes(changes), env=env)
             tree = self.git("write-tree", "--missing-ok", env=env).stdout.decode().strip()
-            author = {}
+            author = dict(env)
             for role in ("AUTHOR", "COMMITTER"):
                 author["GIT_" + role + "_NAME"] = "AI4S scheduler"
                 author["GIT_" + role + "_EMAIL"] = "ai4s@users.noreply.github.com"
@@ -347,7 +378,7 @@ class Repo(Remote):
                 base, s = self.snapshot()
                 # A delayed first push may have won while the client was offline.
                 for prior, prior_result in sent.items():
-                    known = self.git("merge-base", "--is-ancestor", prior, base, check=False)
+                    known = self.git("merge-base", "--is-ancestor", prior, base, check=False, env=self.outbox)
                     require(known.returncode in (0, 1), "无法确认上次提交，已停止重复提交")
                     if known.returncode == 0:
                         return prior_result
@@ -375,7 +406,10 @@ class Repo(Remote):
                     continue
                 self.last_sent = time.monotonic()
                 try:
-                    p = self.git("push", "--quiet", "origin", f"{commit}:{MAIN}", check=False)
+                    # Delta compression against remote-only blobs would require
+                    # downloading the previous results during a replacement.
+                    p = self.git("push", "--no-thin", "--quiet", "origin", f"{commit}:{MAIN}",
+                                 check=False, env=self.outbox)
                     if p.returncode == 0:
                         return result
                     retryable = temporary(p.stderr)
@@ -385,4 +419,12 @@ class Repo(Remote):
                 uncertain = (base, retryable)
             raise RuntimeError("多次提交冲突，停止本机本次调度")
 
-        return self.recover(transact)
+        # Keep proposed commits only for this transaction, including the
+        # ancestry check after a lost acknowledgement. No fetch uses this overlay.
+        with tempfile.TemporaryDirectory() as td:
+            self.outbox = dict(GIT_OBJECT_DIRECTORY=td, GIT_NO_LAZY_FETCH="1",
+                               GIT_ALTERNATE_OBJECT_DIRECTORIES=str(self.cache.path / "objects"))
+            try:
+                return self.recover(transact)
+            finally:
+                self.outbox = {}

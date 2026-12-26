@@ -120,15 +120,18 @@ def test_recovery(wd):
         assert s["attempts"]==i and s["tasks"][f"{i:03d}"]["status"]=="done"
         assert s["totals"]["running"]["batches"]==0
         assert len(list(cache.glob("started-*")))==i
+        assert not (cache/s["tasks"][f"{i:03d}"]["claim"]).exists()
     print("PASS  已接受领取及结果但回执丢失、下载中断、未送达重新提交，不多领不重标",flush=True)
     exercise("expired")
     s=ledger()
     assert s["tasks"]["008"]["reason"]=="device_offline"
+    assert (cache/s["tasks"]["008"]["claim"]/"answer-1.jsonl").is_file()
     assert not invoke(origin,"git","ls-tree","main","--","results/2026/008.jsonl")
     exercise("result_timeout")
     s=ledger()
     assert s["tasks"]["009"]["status"]=="running" and s["tasks"]["010"]["status"]=="pending"
     assert not invoke(origin,"git","ls-tree","main","--","results/2026/009.jsonl")
+    assert (cache/s["tasks"]["009"]["claim"]/"answer-1.jsonl").is_file()
     print("PASS  恢复时已过期不交结果，持续无法提交只等一个窗口，保留远程租约待超时",flush=True)
 
 
