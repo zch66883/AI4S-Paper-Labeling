@@ -1,0 +1,15 @@
+{
+  "batch": "256",
+  "model": "gpt-6.3-astra",
+  "effort": "low",
+  "seconds": null,
+  "calls": 0,
+  "usage": {},
+  "count": 500,
+  "device": "node-748d5d52",
+  "claim": "9b91830e8ceb4b3c8ce4e7663d206aea",
+  "started": 1798262805,
+  "ended": 1798263382,
+  "status": "error",
+  "reason": "sync_error"
+}
