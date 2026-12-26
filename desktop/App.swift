@@ -8,13 +8,16 @@ private struct Scheduler: Decodable {
     let device: String
     let workers: Int
     let batches: Int?
+    let currentOnly: Bool?
+    let deadline: TimeInterval?
     let workspace: String
 }
 private struct Progress: Decodable {
     let pid: Int32
     let phase: String
     let workspace: String?
-    let requeued: Int?
+    let requeued, probe: Int?
+    let retryAt: TimeInterval?
     let issued, completed, failed: Int
     let reason: String
 }
@@ -42,13 +45,27 @@ private func projectRoot() -> URL? {
 }
 
 
+private enum ClaimMode: String, CaseIterable {
+    case continuous, current, fixed, timed
+
+    var title: String {
+        switch self {
+        case .continuous: return "持续领取"
+        case .current: return "当前工作区"
+        case .fixed: return "指定块数"
+        case .timed: return "定时领取"
+        }
+    }
+}
+
 private enum Phase: String {
     case ready = "就绪", running = "运行中", waiting = "等待重连", finishing = "收尾中", stopped = "已停止"
+    case cooldown = "暂停领取", probe = "试领中", delivering = "核对结果", revisit = "等待交回"
     case done = "已结束", quota = "额度用尽", error = "运行异常", missing = "未连接"
     var tint: Color {
         switch self {
-        case .ready, .running, .done: return Brand.accent
-        case .quota, .waiting: return Brand.warning
+        case .ready, .running, .done, .probe, .delivering: return Brand.accent
+        case .quota, .waiting, .cooldown, .revisit: return Brand.warning
         case .missing: return Brand.muted
         case .error: return Brand.danger
         case .finishing: return Brand.warning
@@ -119,7 +136,8 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     let defaults: UserDefaults
     @Published var workers: String
     @Published var batches: String
-    @Published var continuous: Bool
+    @Published var mode: ClaimMode
+    @Published var deadline: Date
     @Published var phase: Phase = .missing
     @Published var message = ""
     @Published var busy = false
@@ -132,6 +150,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var selected = ""
     @Published var fetching = false
     @Published var connectionError = ""
+    @Published var recoveryNote = ""
     @Published var showSetup = false
     @Published var configuring = false
     @Published var setupMessage = ""
@@ -150,21 +169,27 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     private var nextCheck = Date.distantPast
     fileprivate var lastRunWorkspace: String?
     fileprivate var startWorkspace: String?
+    private var completedDeadline: TimeInterval?
+    var timedEnd: Bool {
+        mode == .timed && phase == .done && completedDeadline == TimeInterval(cutoff)
+    }
     var frozen: Bool { busy || active || installing || configuring }
     var idleForUpdate: Bool { !frozen && !fetching && !checking && !showSetup && updateDialog == nil }
     var current: Workspace? { workspaces.first { $0.name == selected } }
     var connected: Bool { current?.device != nil && connectionError.isEmpty && !(active && phase == .waiting) }
     var canStart: Bool { !frozen && !fetching && connected && validation == nil }
-    var route: [String] {
-        let names = workspaces.map { $0.name }
-        let start = active ? (startWorkspace ?? selected) : selected
-        guard let index = names.firstIndex(of:start) else { return [] }
-        let order = Array(names[index...]) + Array(names[..<index])
-        if active, let running = lastRunWorkspace, let next = order.firstIndex(of:running) {
-            return Array(order[next...])
+    var scopeDescription: String {
+        switch mode {
+        case .continuous: return "自动跨工作区领取"
+        case .current:
+            let target = active ? (startWorkspace ?? selected) : selected
+            return target.isEmpty || !connected ? "仅在所选工作区领取" : "仅在 \(target) 工作区领取"
+        case .fixed: return "跨工作区合计，含重试"
+        case .timed: return "自动跨工作区领取"
         }
-        return order
     }
+    // The picker shows minutes. Never carry hidden seconds into the scheduler.
+    var cutoff: Int { Int(floor(deadline.timeIntervalSince1970 / 60)) * 60 }
     var needsSetup: Bool { !active && !busy && !connected }
     var local: URL { folder.appendingPathComponent(".local") }
     init(_ url: URL, defaults: UserDefaults = .standard, load: Bool = true) {
@@ -172,7 +197,10 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         self.defaults = defaults
         workers = defaults.string(forKey: "workers") ?? "4"
         batches = defaults.string(forKey: "batches") ?? "1"
-        continuous = !defaults.bool(forKey: "fixedCount")
+        mode = ClaimMode(rawValue:defaults.string(forKey:"claimMode") ?? "")
+            ?? (defaults.bool(forKey:"fixedCount") ? .fixed : .continuous)
+        deadline = (defaults.object(forKey:"claimDeadline") as? Date)
+            ?? Date(timeIntervalSince1970:(floor(Date().timeIntervalSince1970 / 60) + 60) * 60)
         automatic = (defaults.object(forKey: "autoInstall") as? Bool) ?? true
         selected = defaults.string(forKey: "workspace") ?? ""
         refresh()
@@ -327,10 +355,17 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         fetching = true
         let root = folder
         let choice = selected
+        let recover = !active && ["inflight", "outbox"].contains { name in
+            let path = local.appendingPathComponent(name).path
+            return (try? FileManager.default.contentsOfDirectory(atPath:path).isEmpty) == false
+        }
         DispatchQueue.global(qos: .utility).async {
             let (data, error) = callScript(in: root, args: ["scripts/portal.py", "status", choice])
             let list = try? JSONDecoder().decode([Workspace].self, from: data)
+            // This command only settles previously validated results under the scheduler lock.
+            let deliveryError = recover ? callScript(in:root, args:["scripts/worker.py", "recover"]).1 : nil
             DispatchQueue.main.async {
+                self.recoveryNote = deliveryError == nil ? "" : "待提交结果尚未确认，已保留。请检查网络、设备授权和日志。"
                 self.lastQuery = Date()
                 self.fetching = false
                 if let list { self.workspaces = list }
@@ -369,7 +404,9 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         if let n = number(workers) { defaults.set(String(n), forKey:"workers") }
         if let n = number(batches) { defaults.set(String(n), forKey:"batches") }
         if connected { defaults.set(selected, forKey:"workspace") }
-        defaults.set(!continuous, forKey:"fixedCount")
+        defaults.set(mode.rawValue, forKey:"claimMode")
+        defaults.set(mode == .fixed, forKey:"fixedCount")
+        if mode == .timed { defaults.set(deadline, forKey:"claimDeadline") }
         notice = ""
     }
 
@@ -381,7 +418,10 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     var validation: String? {
         if active { return nil }
         if number(workers) == nil { return "并行 Agent 数请填正整数。" }
-        if !continuous && number(batches) == nil { return "领取块数请填正整数。" }
+        if mode == .fixed && number(batches) == nil { return "领取块数请填正整数。" }
+        if mode == .timed && TimeInterval(cutoff) <= Date().timeIntervalSince1970 {
+            return "已到截止时间，请设置新的截止时间。"
+        }
         return nil
     }
 
@@ -389,11 +429,19 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         if installing { return "正在安装新版，完成后将重新打开应用。" }
         if !notice.isEmpty { return notice }
         if active { return message }
+        if !recoveryNote.isEmpty { return recoveryNote }
+        if phase == .error && !message.isEmpty { return message }
         if fetching && current == nil { return "正在读取工作区…" }
         if !connected { return "连接成功后即可开始标注。" }
-        if let invalid = validation { return invalid }
+        if let invalid = validation {
+            if timedEnd {
+                return message + " 重新领取请调整时间。"
+            }
+            return invalid
+        }
         if !message.isEmpty && selected == lastRunWorkspace { return message }
-        if !continuous, let n = number(batches) { return "本轮各工作区合计最多领取 \(n) 块。" }
+        if mode == .fixed, let n = number(batches) { return "本轮最多领取 \(n) 块，达到上限后完成在途任务。" }
+        if mode == .timed { return "按本机时间停止领取，已领取的块会继续处理并提交。" }
         return "优先领取普通块，首次失败的块排到队尾。"
     }
 
@@ -406,6 +454,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             return
         }
         let wasActive = active
+        completedDeadline = nil
         let running = info.pid > 1 && kill(info.pid, 0) == 0
         let latest: Progress? = read(local.appendingPathComponent("run-state.json"))
         let state = latest?.pid == info.pid ? latest : nil
@@ -418,20 +467,45 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         if running {
             if !wasActive {
                 workers = String(info.workers)
-                continuous = info.batches == nil
+                if let end = info.deadline {
+                    deadline = Date(timeIntervalSince1970:end)
+                    mode = .timed
+                } else {
+                    mode = info.currentOnly == true ? .current : (info.batches == nil ? .continuous : .fixed)
+                }
                 if let n = info.batches { batches = String(n) }
             }
             if !wasActive || moved {
                 selected = actual
                 if moved && !fetching { discover() }
             }
-            let closing = FileManager.default.fileExists(atPath: stop.path) || state?.phase == "draining"
+            let due = info.deadline.map { $0 <= Date().timeIntervalSince1970 } ?? false
+            let closing = due || FileManager.default.fileExists(atPath: stop.path) || state?.phase == "draining"
             phase = closing ? .finishing : .running
-            if state?.phase == "waiting" {
+            if state?.phase == "waiting" || state?.phase == "offline" {
                 phase = .waiting
-                message = closing ? "等待重连以提交剩余结果，最长 5 分钟。" : "已暂停领取，等待服务器重连，最长 5 分钟。"
+                if closing { message = "已停领，正在核对尚未确认的结果。" }
+                else if state?.phase == "offline" { message = "持续断网，已停止计算。联网后自动核对并接续。" }
+                else { message = "暂停领取，5 分钟内尝试恢复当前任务。" }
             } else if closing {
-                message = "已停止领取，正在提交在途结果。"
+                message = due ? "已到截止时间，正在完成已领取的块。" : "已停止领取，正在提交在途结果。"
+            } else if let s = state, s.phase == "cooldown" {
+                phase = .cooldown
+                let seconds = max(0, Int((s.retryAt ?? 0) - Date().timeIntervalSince1970))
+                let countdown = String(format:"%d:%02d", seconds/60, seconds%60)
+                message = seconds > 0 ? "连续失败或服务异常，\(countdown) 后用 1 个 Agent 试领。" : "等待在途块收尾，随后用 1 个 Agent 试领。"
+            } else if state?.phase == "model_wait" {
+                phase = .cooldown
+                message = "模型服务暂不可用，核对领取权后自动重试。"
+            } else if state?.phase == "probe" {
+                phase = .probe
+                message = "第 \(state?.probe ?? 1) 次单 Agent 试领，成功后恢复原并行数。"
+            } else if state?.phase == "delivering" {
+                phase = .delivering
+                message = "正在核对和补交上次已完成的结果。"
+            } else if state?.phase == "revisit" {
+                phase = .revisit
+                message = "其他设备还有在途块。发现交回的任务后自动接续。"
             } else if let s = state, s.issued > 0 {
                 message = "\(actual) · 已领 \(s.issued) 块，完成 \(s.completed) 块"
                     + (s.failed > 0 ? "，未完成 \(s.failed) 块" : "")
@@ -440,6 +514,9 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         } else if state?.phase == "finished" && state?.reason == "network_timeout" && selected == actual {
             phase = .error
             message = "服务器连接超时，已停领。请重连后核对进度。"
+        } else if state?.phase == "finished" && state?.reason == "access" && selected == actual {
+            phase = .error
+            message = "已停止领取。请检查设备授权、工作区开放状态和客户端版本。"
         } else if !connected || selected != actual {
             phase = connected ? .ready : .missing
             message = ""
@@ -448,10 +525,23 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                     + ((s.requeued ?? 0) > 0 ? "，回队 \(s.requeued ?? 0) 次" : "")
             switch s.reason {
             case "quota": phase = .quota; message = "Codex 额度用尽，已停止领取。" + counts
+            case "circuit_open": phase = .error; message = "连续 3 次试领失败。请排查后手动启动。" + counts
+            case "storage": phase = .error; message = "本机存储不可用。请检查磁盘空间和目录权限。"
+            case "local_error": phase = .error; message = "本机执行失败，已停领。请查看本机日志。"
+            case "configuration": phase = .error; message = "已停止领取。请检查 Codex 版本、模型权限和配置。"
             case "sync_error": phase = .error; message = "服务器未确认提交，请核对进度和日志。" + counts
             case "error": phase = .error; message = "请检查 Codex 登录和会话日志。" + counts
             case "app_closed", "interrupted": phase = .stopped; message = "任务中断。" + counts
             case "stopped": phase = .stopped; message = counts
+            case "deadline":
+                completedDeadline = info.deadline
+                if mode == .timed && info.deadline == TimeInterval(cutoff) {
+                    phase = .done
+                    message = "已到截止时间，" + counts
+                } else {
+                    phase = .ready
+                    message = ""
+                }
             case "empty": phase = .done; message = "没有可领取的块。" + counts
             default: phase = .done; message = counts
             }
@@ -468,7 +558,9 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         guard let count = number(workers), canStart else { return nil }
         var args = ["start", "--workspace", selected, "--workers", String(count),
                     "--owner-pid", String(ProcessInfo.processInfo.processIdentifier)]
-        if !continuous, let n = number(batches) { args += ["--blocks", String(n)] }
+        if mode == .current { args.append("--current-only") }
+        if mode == .timed { args += ["--deadline", String(cutoff)] }
+        if mode == .fixed, let n = number(batches) { args += ["--blocks", String(n)] }
         return args
     }
     func act(start: Bool) {
@@ -590,6 +682,13 @@ private extension View {
 
 private struct Panel: View {
     @ObservedObject var model: Controller
+    private static let deadlineText: DateFormatter = {
+        let value = DateFormatter()
+        value.locale = Locale(identifier:"en_US_POSIX")
+        value.timeZone = .autoupdatingCurrent
+        value.dateFormat = "yyyy/MM/dd HH:mm"
+        return value
+    }()
     private static let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
         .flatMap { NSImage(contentsOf: $0) }
 
@@ -765,12 +864,12 @@ private struct Panel: View {
         .panelCard()
     }
 
-    private func mode(_ title: String, continuous: Bool) -> some View {
-        let selected = model.continuous == continuous
-        return Button { model.continuous = continuous } label: {
-            Text(title).font(.system(size: 12.5, weight: .medium))
+    private func modeButton(_ choice: ClaimMode) -> some View {
+        let selected = model.mode == choice
+        return Button { model.mode = choice } label: {
+            Text(choice.title).font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(selected ? Brand.accent : Brand.muted)
-                .frame(width: 78, height: 26)
+                .frame(width: 82, height: 27)
                 .background(selected ? Brand.surface : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? Brand.line : Color.clear))
                 .contentShape(Rectangle())
@@ -787,35 +886,47 @@ private struct Panel: View {
             .frame(height: 46).help("每个 Agent 同时处理 1 块")
             Brand.line.frame(height: 1)
             HStack(spacing: 8) {
-                Text(model.continuous ? "领取方式" : "领取上限")
-                if !model.continuous {
-                    NumberBox(value: $model.batches, name: "本机领取块数")
-                    Text("块").foregroundStyle(Brand.muted)
-                }
+                Text("领取方式")
                 Spacer()
                 HStack(spacing: 0) {
-                    mode("持续领取", continuous: true)
-                    mode("指定块数", continuous: false)
-                }.padding(2).background(Brand.track, in: RoundedRectangle(cornerRadius: 8))
-                 .accessibilityElement(children: .contain).accessibilityLabel("领取方式")
-                 .help("有空位就领取，自动接续各工作区。指定块数包含重试，以本轮总领取次数为准。")
+                    ForEach(ClaimMode.allCases, id: \.self) { choice in modeButton(choice) }
+                }
+                .padding(2).background(Brand.track, in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("领取方式")
             }.frame(height: 46)
             Brand.line.frame(height: 1)
-            HStack {
-                Text("接续顺序")
-                Spacer()
-                let order = model.route.joined(separator:"  →  ")
-                Text(model.connected ? order : "连接后显示")
-                    .font(.system(size:13,weight:.medium).monospacedDigit())
-                    .foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.tail)
-                    .help(order)
-            }.frame(height:46).help("从所选工作区开始，按列表顺序接续，每轮各访问一次。重试也计入本轮总上限。")
+            HStack(spacing: 8) {
+                Image(systemName: model.mode == .timed ? "clock" : (model.mode == .current ? "tray" : "tray.2"))
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.accent)
+                Text(model.scopeDescription)
+                    .font(.system(size:13,weight:.medium)).foregroundStyle(Brand.muted)
+                    .lineLimit(1).truncationMode(.middle).help(model.scopeDescription)
+                Spacer(minLength: 4)
+                if model.mode == .fixed {
+                    Text("上限").foregroundStyle(Brand.muted)
+                    NumberBox(value: $model.batches, name: "本轮领取上限")
+                    Text("块")
+                } else if model.mode == .timed {
+                    Text("截止").foregroundStyle(Brand.muted)
+                    if model.active {
+                        Text(Self.deadlineText.string(from:model.deadline))
+                            .monospacedDigit().fontWeight(.medium)
+                    } else {
+                        DatePicker("领取截止时间", selection:$model.deadline, displayedComponents:[.date,.hourAndMinute])
+                            .datePickerStyle(.compact).labelsHidden().fixedSize()
+                            .environment(\.locale, Locale(identifier:"zh_CN"))
+                            .accessibilityLabel("领取截止时间")
+                            .help("按这台 Mac 的本地日期和时间停止领取，已领取的块正常完成。")
+                    }
+                }
+            }.frame(height:46)
         }
         .font(.system(size: 14, weight: .medium)).panelCard().disabled(model.frozen)
     }
 
     private var status: some View {
-        let invalid = model.connected && model.validation != nil
+        let invalid = model.connected && model.validation != nil && !model.timedEnd
         let commandFailed = !model.notice.isEmpty && !model.busy
         let warn = invalid || commandFailed || model.phase == .error
         let tint = warn ? Brand.danger : model.phase.tint
@@ -823,7 +934,7 @@ private struct Panel: View {
         if commandFailed { title = model.active ? "停止失败" : "启动失败" }
         else if invalid { title = "检查设置" }
         else if model.busy { title = model.active ? "收尾中" : "启动中" }
-        else if !model.connected && !model.active { title = "未启动" }
+        else if !model.connected && !model.active && model.phase != .error { title = "未启动" }
         else { title = model.phase.rawValue }
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
@@ -906,7 +1017,8 @@ private struct Panel: View {
         }
         .onChange(of: model.workers) { _ in model.remember() }
         .onChange(of: model.batches) { _ in model.remember() }
-        .onChange(of: model.continuous) { _ in model.remember() }
+        .onChange(of: model.mode) { _ in model.remember(); model.refresh() }
+        .onChange(of: model.deadline) { _ in model.remember(); model.refresh() }
         .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in
             model.tick()
         }
@@ -998,8 +1110,14 @@ private struct Panel: View {
             model.selected = "2026"
             model.phase = .ready
             precondition(model.arguments(start:true)?.contains("2026") == true)
-            model.continuous = !dest.contains("fixed")
-            if !model.continuous { model.batches = "8" }
+            model.mode = dest.contains("fixed") ? .fixed : (dest.contains("current") ? .current : .continuous)
+            if model.mode == .fixed { model.batches = "8" }
+            if dest.contains("timed") {
+                model.mode = .timed
+                let tomorrow = Calendar.current.date(byAdding:.day,value:1,to:Date())!
+                model.deadline = Calendar.current.date(bySettingHour:8,minute:0,second:0,of:tomorrow)!
+                if dest.contains("expired") { model.deadline = Date().addingTimeInterval(-3600) }
+            }
             precondition(model.arguments(start:false) == ["stop"])
             if dest.contains("run") || dest.contains("stop") || dest.contains("wait") {
                 model.active = true
@@ -1008,7 +1126,22 @@ private struct Panel: View {
             }
             if dest.contains("wait") {
                 model.phase = .waiting
-                model.message = "已暂停领取，等待服务器重连，最长 5 分钟。"
+                model.message = "暂停领取，5 分钟内尝试恢复当前任务。"
+            }
+            if dest.contains("cooldown") {
+                model.active = true
+                model.phase = .cooldown
+                model.message = "连续失败或服务异常，4:32 后用 1 个 Agent 试领。"
+            }
+            if dest.contains("probe") {
+                model.active = true
+                model.phase = .probe
+                model.message = "第 1 次单 Agent 试领，成功后恢复原并行数。"
+            }
+            if dest.contains("longwait") {
+                model.active = true
+                model.phase = .waiting
+                model.message = "持续断网，已停止计算。联网后自动核对并接续。"
             }
             if dest.contains("stop") {
                 model.phase = .finishing
@@ -1026,7 +1159,7 @@ private struct Panel: View {
             }
             if dest.contains("invalid") { model.workers = "0" }
             if dest.contains("update") {
-                model.pendingUpdate = UpdatePlan(current:"2.0.0",latest:"2.0.1",ticket:"demo",notes:"",app:true)
+                model.pendingUpdate = UpdatePlan(current:"2.1.0",latest:"2.1.1",ticket:"demo",notes:"",app:true)
             }
             window.appearance = NSAppearance(named: dest.contains("dark") ? .darkAqua : .aqua)
             if setupOnly { window.setContentSize(host.fittingSize) }

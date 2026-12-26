@@ -15,7 +15,7 @@ BIN = 'PaperLabeler'
 VERSION = json.loads((DESKTOP / 'version.json').read_bytes())
 
 
-SCRIPTS = ("common", "tunnel", "dbclient", "portal", "monitor", "validate", "run", "worker", "claim")
+SCRIPTS = ("common", "tunnel", "dbclient", "portal", "monitor", "validate", "run", "worker", "claim", "resilience")
 RULES = (json.loads((ROOT / "config.json").read_bytes())["rules"], "标注提示词.md", "补标提示词.md")
 
 

@@ -4,14 +4,17 @@ import http.client
 import json
 import re
 import socket
+import subprocess
 import time
 from urllib.parse import quote
 import uuid
 
 from common import CONFIG, dump, identity, manifest, require, sha, workspace
 
-from tunnel import PORT, SETTINGS, profile, sockets
+from tunnel import PORT, SETTINGS, TunnelRejected, open_tunnel, profile, sockets
 RECOVERY_SECONDS = 300
+RETRY_SECONDS = 3
+RETRY_MAX = 30
 
 
 class PrivateAPI(http.client.HTTPConnection):
@@ -28,6 +31,10 @@ class PrivateAPI(http.client.HTTPConnection):
 
 class NetworkError(RuntimeError):
     """Retry only failed reads or requests with a stable idempotency key."""
+
+
+class AccessDenied(ValueError):
+    """Permanent device or workspace failure. Never retry as a network error."""
 
 
 class NetworkTimeout(RuntimeError):
@@ -79,15 +86,15 @@ def query(path, data=None, token=None, binary=False, timeout=15, connection=None
             # Losing one claim must not abort other devices or other active slots.
             reason = json.loads(raw).get("detail")
             if reason == "workspace version mismatch":
-                raise ValueError("工作区规则版本不同，请检查应用更新。")
+                raise AccessDenied("工作区规则版本不同，请检查应用更新。")
             if reason == "workspace is read-only":
-                raise ValueError("此工作区暂未开放领取。")
+                raise AccessDenied("此工作区暂未开放领取。")
             if reason == "stale" and binary:
                 return None
             if reason in ("stale", "stale or conflicting submission") and path.endswith("/finish"):
                 return {"status": "stale"}
         if resp.status in (401, 403):
-            raise ValueError("设备凭证未获授权，请重新导入。")
+            raise AccessDenied("设备凭证未获授权，请重新导入。")
         require(resp.status == 200, "标注服务拒绝请求，请检查设备授权和工作区版本（HTTP %s）" % resp.status)
         if binary:
             require(sha(raw) == resp.getheader("X-Content-SHA256"), "论文块摘要校验失败")
@@ -136,33 +143,62 @@ class Database:
         self.m = None
         self.on_wait = None
         self.cancel_wait = None
+        self.on_outage = None
+        self.next_tunnel_check = 0
 
-    def recover(self, operation):
-        """One retry window per operation. The body and request ID never change."""
+    def reconnect(self):
+        # Also works with the standalone CLI. The GUI need not be visible for recovery.
+        if time.monotonic() < self.next_tunnel_check:
+            return
+        self.next_tunnel_check = time.monotonic() + 15
+        info = self.connection or profile()
+        if info:
+            try:
+                open_tunnel(info)
+            except TunnelRejected as exc:
+                raise AccessDenied(str(exc)) from None
+            except (ValueError, OSError, subprocess.TimeoutExpired):
+                pass  # Still offline. Keep the original request and the same deadline.
+
+    def recover(self, operation, *, action=None):
+        """Retry the exact request. After the grace period only a live scheduler may wait."""
         deadline = time.monotonic() + RECOVERY_SECONDS
-        delay = 3
-        waiting = False
+        delay = RETRY_SECONDS
+        waiting = offline = False
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise NetworkTimeout("等待标注服务超时，调度已停止。")
+            if not offline and remaining <= 0:
+                if not self.on_outage or not self.on_outage():
+                    raise NetworkTimeout("等待标注服务超时，已停止领取。")
+                offline = True
+            if waiting and self.cancel_wait and self.cancel_wait():
+                raise NetworkTimeout("已停止等待服务器重连。")
             try:
-                result = operation(min(20, remaining))
+                if offline:
+                    # An asymmetric outage can deliver a heartbeat while losing every
+                    # reply. Never keep extending interrupted work in that situation.
+                    query(self.path+"snapshot", token=self.token, timeout=8, connection=self.connection)
+                    if self.cancel_wait and self.cancel_wait():
+                        raise NetworkTimeout("已停止等待服务器重连。")
+                if offline and action == "heartbeat":
+                    result = dict(renewed={}, expired=[])
+                else:
+                    result = operation(20 if offline else min(20, remaining))
             except NetworkError:
                 if not self.on_wait or (self.cancel_wait and self.cancel_wait()):
                     raise
                 if not waiting:
                     waiting = True
                     self.on_wait(True)
-                wake = min(deadline, time.monotonic() + delay)
-                while True:
-                    left = wake - time.monotonic()
-                    if left <= 0:
-                        break
+                self.reconnect()
+                wake = time.monotonic() + delay
+                if not offline:
+                    wake = min(wake, deadline)
+                while time.monotonic() < wake:
                     if self.cancel_wait and self.cancel_wait():
-                        raise
-                    time.sleep(min(.2, left))
-                delay = min(20, 2*delay)
+                        raise NetworkTimeout("已停止等待服务器重连。")
+                    time.sleep(max(0, min(.2, wake - time.monotonic())))
+                delay = min(RETRY_MAX, 2*delay)
             else:
                 if waiting:
                     self.on_wait(False)
@@ -182,13 +218,28 @@ class Database:
     def post(self, action, body):
         payload = dict(identity=self.version, **body)
         return self.recover(lambda timeout: query(self.path + action, payload, self.token,
-                                                  action == "batch", timeout))
+                                                  action == "batch", timeout, self.connection), action=action)
 
     def reserve(self, n, cancelled, eligible, replacement):
         if cancelled():
             return []
-        return self.post("claim", dict(count=min(n, 64), request_id=uuid.uuid4().hex,
-                                       eligible=eligible or {}, replacement=replacement))
+        payload = dict(identity=self.version, count=min(n, 64), request_id=uuid.uuid4().hex,
+                       eligible=eligible or {}, replacement=replacement)
+        sent = False
+        def issue(timeout):
+            nonlocal sent
+            # The first POST may never have arrived. Replaying it after the
+            # cutoff could create a new assignment, even with the original ID.
+            if cancelled():
+                return None if sent else []
+            sent = True
+            return query(self.path+"claim", payload, self.token, timeout=timeout, connection=self.connection)
+        try:
+            return self.recover(issue, action="claim")
+        except (NetworkError, NetworkTimeout):
+            if sent and cancelled():
+                return None  # Only a read-only lookup is permitted now.
+            raise
 
     def download(self, t):
         raw = self.post("batch", dict(ticket=ticket(t)))
@@ -208,7 +259,7 @@ class Database:
 
     def finish(self, report, interruption=""):
         t = report["ticket"]
-        error = interruption or report.get("error")
+        error = report.get("error") or (interruption if "items" not in report else "")
         data = dict(ticket=ticket(t), seconds=report.get("seconds"), usage=report.get("usage", {}),
                     calls=report.get("calls", 0))
         if error:

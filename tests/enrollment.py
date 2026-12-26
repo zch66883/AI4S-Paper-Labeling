@@ -137,7 +137,10 @@ def test(db, api_port, proxy, td, name):
             assert scalar(db, "SELECT count(*) FROM requests WHERE ws=%s", name) == 1
             c.call("portal", "disconnect")
             time.sleep(.25)
-            assert "SSH" in c.call("portal", "status", name, expected=1)
+            assert "SSH 身份验证失败" in c.call("portal", "status", name, expected=1)
+            assert "SSH 身份验证失败" in c.run("--blocks", "1", expected=2)
+            assert json.loads((c.local/"run-state.json").read_bytes())["reason"]=="access"
+            assert scalar(db, "SELECT count(*) FROM requests WHERE ws=%s", name) == 1
             print("PASS revoked device cannot claim via existing tunnel, new SSH login denied; history retained")
         finally:
             c.call("portal","disconnect")

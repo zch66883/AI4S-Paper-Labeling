@@ -40,13 +40,33 @@ scenario = r'''
         model.workers = "0"
         precondition(!model.canStart && model.summary.contains("并行"))
         model.workers = "4"
-        model.continuous = false
+        model.mode = .fixed
         model.batches = "2"
         precondition(model.summary.contains("2 块") && model.canStart)
         model.batches = "5"
-        precondition(model.canStart && model.summary.contains("5 块") && model.route==[first,second])
-        model.continuous = true
-        precondition(model.summary.contains("队尾") && !model.arguments(start:true)!.contains("--blocks"))
+        precondition(model.canStart && model.summary.contains("5 块") && model.arguments(start:true)!.suffix(2)==["--blocks","5"])
+        model.mode = .timed
+        model.batches = "0"
+        model.deadline = Date().addingTimeInterval(-90)
+        precondition(!model.canStart && model.validation!.contains("截止时间") && model.arguments(start:true)==nil)
+        let target = (Int(Date().timeIntervalSince1970)/60+90)*60
+        model.deadline = Date(timeIntervalSince1970:Double(target+59))
+        precondition(model.canStart && model.summary.contains("本机时间") && model.scopeDescription.contains("跨工作区"))
+        let timed = model.arguments(start:true)!
+        precondition(timed.suffix(2)==["--deadline",String(target)] && !timed.contains("--blocks") && !timed.contains("--current-only"))
+        model.remember()
+        let restored=Controller(root,defaults:preferences,load:false)
+        precondition(restored.mode == .timed && restored.cutoff==target)
+        print("PASS  定时方式按本机时刻截止，不携带隐藏秒数，过期禁止启动，恢复日期与时间设置")
+        model.mode = .current
+        model.batches = "0"
+        precondition(model.canStart && model.scopeDescription.contains(first))
+        precondition(model.arguments(start:true)!.contains("--current-only") && !model.arguments(start:true)!.contains("--blocks"))
+        model.remember()
+        precondition(Controller(root,defaults:preferences,load:false).mode == .current)
+        model.batches = "5"
+        model.mode = .continuous
+        precondition(model.summary.contains("队尾") && !model.arguments(start:true)!.contains("--blocks") && !model.arguments(start:true)!.contains("--current-only"))
         print("PASS  未连接禁止领取、导入凭证、已连接、跨区重新核验、块数校验")
         let update = UpdatePlan(current:"2.0.0",latest:"2.1.0",ticket:"test",notes:"更新内容",app:true)
         model.presentUpdate(update)
@@ -60,6 +80,7 @@ scenario = r'''
         model.presentUpdate(update,background:true)
         precondition(model.pendingUpdate==nil && !preferences.bool(forKey:"autoInstall"))
         model.automatic=true
+        model.mode = .current
         model.workers="1"
         try Data("slow".utf8).write(to:root.appendingPathComponent(".local/mode"))
         model.act(start:true)
@@ -84,13 +105,56 @@ scenario = r'''
         let pid = ProcessInfo.processInfo.processIdentifier
         let fakeInfo: [String:Any] = ["pid":pid,"device":"wait","workers":1,"workspace":first]
         let fakeState: [String:Any] = ["pid":pid,"phase":"waiting","issued":1,"completed":0,"failed":0,"reason":""]
+        var timedInfo=fakeInfo
+        let end=(Int(Date().timeIntervalSince1970)/60-1)*60
+        timedInfo["deadline"]=end
+        var timedState=fakeState
+        timedState["phase"]="running"
+        try JSONSerialization.data(withJSONObject:timedInfo).write(to:infoFile)
+        try JSONSerialization.data(withJSONObject:timedState).write(to:stateFile)
+        model.refresh()
+        precondition(model.phase == .finishing && model.mode == .timed && model.cutoff == end)
+        precondition(model.message.contains("截止时间") && !model.canStart)
+        timedInfo["pid"]=0
+        timedState["pid"]=0
+        timedState["phase"]="finished"
+        timedState["reason"]="deadline"
+        timedState["completed"]=1
+        try JSONSerialization.data(withJSONObject:timedInfo).write(to:infoFile)
+        try JSONSerialization.data(withJSONObject:timedState).write(to:stateFile)
+        model.refresh()
+        try await waitFor {model.timedEnd}
+        precondition(!model.canStart && model.summary.contains("完成 1 块"))
+        model.deadline=Date().addingTimeInterval(7200)
+        model.refresh()
+        precondition(model.phase == .ready && model.canStart && !model.timedEnd)
+        print("PASS  到点显示收尾和完成数，更改至未来时间后可再次启动")
         try JSONSerialization.data(withJSONObject:fakeInfo).write(to:infoFile)
         try JSONSerialization.data(withJSONObject:fakeState).write(to:stateFile)
         model.refresh()
         precondition(model.phase == .waiting && !model.connected && !model.canStart && model.summary.contains("5 分钟"))
-        model.lastRunWorkspace=second
-        precondition(model.route==[second])
-        model.lastRunWorkspace=first
+        for (phase, expected, text) in [
+            ("offline",Phase.waiting,"联网后自动"),
+            ("cooldown",Phase.cooldown,"1 个 Agent"),
+            ("model_wait",Phase.cooldown,"模型服务"),
+            ("delivering",Phase.delivering,"补交"),
+            ("probe",Phase.probe,"第 2 次"),
+            ("revisit",Phase.revisit,"自动接续")] {
+            var temporary = fakeState
+            temporary["phase"] = phase
+            temporary["retryAt"] = Date().timeIntervalSince1970 + 267
+            temporary["probe"] = 2
+            try JSONSerialization.data(withJSONObject:temporary).write(to:stateFile)
+            model.refresh()
+            precondition(model.phase == expected && model.summary.contains(text))
+            precondition(!model.canStart && !model.idleForUpdate)
+        }
+        print("PASS  长断网、冷却倒计时、模型服务恢复、补交、单 Agent 试领和回看")
+        model.mode = .current
+        model.selected = second
+        precondition(!model.scopeDescription.contains(second))
+        model.selected = first
+        model.mode = .continuous
         var inactive = fakeInfo
         inactive["pid"] = 0
         var paused=fakeState
@@ -102,6 +166,13 @@ scenario = r'''
         model.refresh()
         try await waitFor {model.phase == .error}
         precondition(model.summary.contains("超时"))
+        for (reason, message) in [("quota","额度用尽"),("circuit_open","3 次试领"),
+                                    ("storage","磁盘空间"),("configuration","模型权限"),("access","设备授权")] {
+            paused["reason"] = reason
+            try JSONSerialization.data(withJSONObject:paused).write(to:stateFile)
+            model.refresh()
+            precondition(!model.active && model.summary.contains(message))
+        }
         let cred = local.appendingPathComponent("database.json")
         try FileManager.default.moveItem(at:cred,to:local.appendingPathComponent("removed"))
         model.discover()

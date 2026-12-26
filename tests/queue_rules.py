@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 import uuid
 
 from psycopg.types.json import Jsonb
@@ -93,8 +94,37 @@ def routing(db,port):
         print("PASS  四区接续，合计上限 5 跨区按 2+2+1 分配，持续领取绕回一次，重标不跨区")
 
 
+def current_only(db, port):
+    with workspaces(db,port,4,3) as (c,names):
+        c.ws = names[2]
+        assert "not allowed" in c.run("--blocks","1","--current-only",expected=2)
+        assert "not allowed" in c.call("worker","start","--blocks","1","--current-only",expected=2)
+        assert scalar(db,"SELECT count(*) FROM requests")==0
+        c.mode("flaky")
+        c.call("worker","start","--workspace",c.ws,"--workers","2","--current-only")
+        end=time.monotonic()+15
+        while time.monotonic()<end:
+            path=c.local/"run-state.json"
+            if path.exists() and json.loads(path.read_bytes())["phase"]=="finished":
+                break
+            time.sleep(.05)
+        info=json.loads((c.local/"scheduler.json").read_bytes())
+        assert info["currentOnly"] and not info["batches"] and info["workspace"]==c.ws
+        state=json.loads(path.read_bytes())
+        assert state["phase"]=="finished" and state["issued"]==5 and state["completed"]==2,state
+        assert scalar(db,"SELECT count(*) FROM tasks WHERE ws=%s AND state='error'",c.ws)==1
+        assert scalar(db,"SELECT count(*) FROM requests WHERE ws<>%s",c.ws)==0
+        assert scalar(db,"SELECT count(*) FROM tasks WHERE ws<>%s AND state='pending'",c.ws)==9
+        c.mode("normal")
+        assert "完成 1 块" in c.run("--current-only","--workers","2")
+        assert "完成 0 块" in c.run("--current-only")
+        assert scalar(db,"SELECT count(*) FROM requests WHERE ws<>%s",c.ws)==0
+        print("PASS  当前工作区在四区中独立领取，重试、领空后都不跨区，三个其他区无领取请求")
+
+
 if __name__=="__main__":
     with cluster() as (socketdir,db), local_api(socketdir) as (port,proxy):
         queue(db,port)
         routing(db,port)
+        current_only(db,port)
         assert scalar(db,"select count(*) from workspaces")==0

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 from common import LOCAL, require, save, sha
 
@@ -91,6 +92,10 @@ def interface_options(host):
     return []
 
 
+class TunnelRejected(ValueError):
+    """The server explicitly rejected the key or its pinned identity changed."""
+
+
 def open_tunnel(info, close=False):
     validate_profile(info)
     require(info["client_key"] == device_key(), "接入文件属于另一台 Mac，请发送本机公钥重新申请。")
@@ -106,9 +111,17 @@ def open_tunnel(info, close=False):
                "-o", "IdentityAgent=none", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no",
                "-o", "ConnectTimeout=8", "-o", "ConnectionAttempts=1"]
     def run(*flags):
-        return subprocess.run(["/usr/bin/ssh", *options, *flags, info["host"]], cwd=LOCAL,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              timeout=15).returncode == 0
+        # ssh -f may keep a pipe open. Collect only the immediate failure privately.
+        with tempfile.TemporaryFile() as errors:
+            proc = subprocess.run(["/usr/bin/ssh", *options, *flags, info["host"]], cwd=LOCAL,
+                                  env=dict(os.environ, LC_ALL="C"), stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=errors, timeout=15)
+            if proc.returncode and "-M" in flags:
+                errors.seek(0)
+                message = errors.read(8192).lower()
+                if b"permission denied" in message or b"host key verification failed" in message:
+                    raise TunnelRejected("SSH 身份验证失败，请联系管理员核对设备授权和服务器公钥。")
+            return proc.returncode == 0
     with (LOCAL / "tunnel.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if close:

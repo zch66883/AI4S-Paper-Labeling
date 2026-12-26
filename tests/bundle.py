@@ -1,0 +1,190 @@
+"""Run an actual signed Mac ZIP in a disposable home with real loopback SSH and Postgres.
+
+The optional --upgrade-from flag exercises the previous app's public GitHub updater
+after publication. Without the flag, the entire rehearsal is offline.
+"""
+import argparse
+import ast
+from contextlib import redirect_stdout
+import hashlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess as sp
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+import zipfile
+
+from database import ROOT, check, cluster, local_api, scalar
+from enrollment import free_port, sshd
+from recovery import wait_until
+import devices
+
+
+def setup(home):
+    bin_dir = home/"bin"
+    bin_dir.mkdir()
+    (bin_dir/"python3").symlink_to(sys.executable)
+    tree = ast.parse((ROOT/"tests/offline.py").read_text())
+    fake = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign)
+                and getattr(n.targets[0],"id",None)=="FAKE")
+    (bin_dir/"codex").write_text(fake)
+    (bin_dir/"codex").chmod(0o700)
+    return dict(HOME=str(home), PATH=str(bin_dir), LANG="en_US.UTF-8", PYTHONDONTWRITEBYTECODE="1")
+
+
+def verify(app, archive):
+    sp.run(["/usr/bin/codesign","--verify","--strict","--all-architectures",app],check=True)
+    binary = app/"Contents/MacOS/PaperLabeler"
+    assert set(sp.check_output(["/usr/bin/lipo","-archs",binary]).split())=={b"x86_64",b"arm64"}
+    with zipfile.ZipFile(archive) as z:
+        for member in z.namelist():
+            assert (app.parent/member).read_bytes()==z.read(member)
+
+
+def test(db, port, proxy, home, archive, previous):
+    env=setup(home)
+    storage=home/"Library/Application Support/AI4S-Paper-Labeling"
+    local=storage/".local"
+    folder=home/"access"
+    folder.mkdir(mode=0o700)
+    candidate=previous or archive
+    sp.run(["/usr/bin/ditto","-x","-k",candidate,home],check=True)
+    app=home/"AI4S 论文标注.app"
+    verify(app,candidate)
+    resources=app/"Contents/Resources"
+    scripts=resources/"client/scripts"
+    client_port=free_port()
+    def run(*args,cwd=home,expected=0,timeout=55):
+        p=sp.run([sys.executable,"-E","-s","-B",*args],cwd=cwd,env=env,
+                 capture_output=True,timeout=timeout)
+        assert p.returncode==expected,(p.returncode,p.stderr.decode()[:300])
+        return p.stdout
+    def portal(action,*args,expected=0):
+        # Redirect only SSH's loopback endpoint numbers, in memory. No production
+        # host, a user's viewer tunnel, or installed file is touched.
+        wrapper=f"""import sys, subprocess
+sys.path.insert(0,{str(scripts)!r})
+import portal
+original=subprocess.run
+def test_ports(args,*a,**kw):
+    args=[('127.0.0.1:{client_port}:127.0.0.1:{port}' if v=='127.0.0.1:18080:127.0.0.1:18080'
+           else v.replace('.api:127.0.0.1:18080','.api:127.0.0.1:{port}') if isinstance(v,str) else v)
+           for v in args]
+    return original(args,*a,**kw)
+subprocess.run=test_ports
+portal.main()"""
+        return run("-c",wrapper,action,*args,expected=expected)
+    def sql(statement):
+        row=db.execute(statement).fetchone()[0]
+        db.commit()
+        return row
+    def admin(*args, key=""):
+        out=io.StringIO()
+        # Same issue/list/revoke parser and registry, only SQL uses the temporary cluster.
+        with patch.object(devices,"compose",sql), patch.object(sys,"argv",[
+                "device","--access",str(folder),*args]), patch("builtins.input",return_value=key), redirect_stdout(out):
+            devices.main()
+        return out.getvalue()
+    def upgrade(action,*args):
+        return json.loads(run(resources/"updater.py",action,app,*args,cwd=storage,timeout=170))
+    pub=json.loads(run(scripts/"portal.py","public-key"))["key"]
+    tokenfile=home/"qa-mac.device.json"
+    with sshd(home,free_port(),port,folder/"authorized_keys") as config, \
+            patch.object(devices,"PREFIX",devices.PREFIX.replace(":18080",":"+str(port))):
+        (folder/"server.json").write_bytes(check.dump(config))
+        names=devices.enabled(sql)
+        assert len(names)==2 and "已签发" in admin("issue","qa-mac","--out",str(tokenfile),key=pub)
+        assert "qa-mac" in admin("list") and not tokenfile.stat().st_mode & 0o077
+        try:
+            assert sorted(json.loads(portal("import",tokenfile))["imported"])==sorted(names)
+            tokenfile.unlink()
+            files=[local/"database.json",local/"device_ed25519",local/"device_ed25519.pub"]
+            preserved=[p.read_bytes() for p in files]
+            assert scalar(db,"SELECT count(*) FROM requests")==0
+            if previous:
+                before=plistlib.loads((app/"Contents/Info.plist").read_bytes())["CFBundleShortVersionString"]
+                plan=upgrade("check")
+                assert plan["app"] and plan["current"]==before
+                assert plan["digest"]=="sha256:"+hashlib.sha256(archive.read_bytes()).hexdigest()
+                verify(app,previous)
+                assert plan["ticket"]==upgrade("check")["ticket"]
+                assert upgrade("install",plan["ticket"])["restart"]
+                verify(app,archive)
+                assert not upgrade("check")["app"]
+                assert [p.read_bytes() for p in files]==preserved
+                print("PASS  在线正式版检查、暂缓、再检查、升级、复核、设备密钥及接入配置保留")
+            verify(app,archive)
+            snapshot=json.loads(portal("status",names[0]))
+            assert snapshot[0]["device"]=="qa-mac" and len(snapshot)==2
+            conn=http.client.HTTPConnection("127.0.0.1",client_port,timeout=5)
+            conn.request("GET","/api/progress?blocks_only=true")
+            assert len(json.loads(conn.getresponse().read())["workspaces"])==2
+            conn.close()
+            assert scalar(db,"SELECT count(*) FROM requests")==0
+            print("PASS  签名包生成公钥、管理员粘贴签发、导入文件、私有 SSH，看进度零领取")
+            proxy.drop={"claim","finish"}
+            worker=scripts/"worker.py"
+            run(worker,"start","--workspace",names[0],"--current-only","--workers","2")
+            pid=json.loads((local/"scheduler.json").read_bytes())["pid"]
+            def done():
+                state=local/"run-state.json"
+                data=json.loads(state.read_bytes()) if state.exists() else {}
+                return data.get("pid")==pid and data.get("phase")=="finished"
+            wait_until(done,40)
+            assert not proxy.drop
+            assert scalar(db,"SELECT count(*) FROM results WHERE ws=%s",names[0])==2
+            assert scalar(db,"SELECT count(*) FROM requests WHERE ws=%s",names[1])==0
+            assert "完成 1 块" in run(scripts/"run.py","--workspace",names[0],"--blocks","1","--execute").decode()
+            assert scalar(db,"SELECT count(*) FROM results WHERE ws=%s",names[1])==1
+            # The server accepts this claim, but the reply is lost immediately
+            # before the cutoff. The app may only recover it by reading the snapshot.
+            proxy.drop={"claim"}
+            proxy.log.clear()
+            end=int(time.time())+3
+            run(worker,"start","--workspace",names[1],"--workers","1","--deadline",str(end))
+            pid=json.loads((local/"scheduler.json").read_bytes())["pid"]
+            wait_until(done,35)
+            timed=json.loads((local/"run-state.json").read_bytes())
+            assert timed["reason"]=="deadline" and timed["issued"]==timed["completed"]==1
+            assert not proxy.drop and proxy.log.count("claim")==1 and time.time()>=end
+            assert scalar(db,"SELECT count(*) FROM results WHERE ws=%s",names[1])==2
+            print("PASS  正式包定时领取，到点只核对已分配任务并收尾，未补领")
+            for temp in ("inflight","outbox"):
+                assert not list((local/temp).glob("**/*"))
+            assert [p.read_bytes() for p in files]==preserved
+            for path in local.rglob("*"):
+                if path.is_file():
+                    assert b"sample_title" not in path.read_bytes()
+                    assert b"synthetic input" not in path.read_bytes()
+            assert not any((home/d).exists() for d in (".git","data","monitor","results"))
+            assert "已移除" in admin("revoke","qa-mac")
+            assert "qa-mac" not in admin("list")
+            # Use the executable entry point here to check the user-facing denial.
+            run(scripts/"portal.py","status",names[0],expected=1)
+            verify(app,archive)
+            print("PASS  包内真实后台调度、领取和提交回执丢失、当前区范围、指定块数跨区、清理、撤销和签名复核")
+        finally:
+            run(scripts/"portal.py","disconnect")
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("archive",type=Path)
+    p.add_argument("--upgrade-from",type=Path)
+    args=p.parse_args()
+    with cluster() as (sock,db),local_api(sock) as (port,proxy), \
+            check.fixture(db,2,width=500),check.fixture(db,2,width=500), \
+            tempfile.TemporaryDirectory(prefix=".ai4s-qa-",dir=Path.home()) as td:
+        db.execute("UPDATE workspaces SET synthetic=false WHERE revision='test'")
+        db.commit()
+        try:
+            test(db,port,proxy,Path(td),args.archive.resolve(),args.upgrade_from and args.upgrade_from.resolve())
+        finally:
+            db.execute("UPDATE workspaces SET synthetic=true WHERE revision='test'")
+            db.commit()

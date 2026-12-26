@@ -14,8 +14,9 @@ import time
 import threading
 from pathlib import Path
 
-from common import CONFIG, LOCAL, YEAR, dump, require, save
-from dbclient import Database, NetworkError, NetworkTimeout, entries, listing
+from common import CONFIG, LOCAL, YEAR, dump, require, save, sha
+from dbclient import AccessDenied, Database, NetworkError, NetworkTimeout, entries, listing
+import resilience as policy
 from validate import annotate, inputs
 
 LOCK = LOCAL / "scheduler.lock"
@@ -70,14 +71,16 @@ def quota_error(events, stderr):
     # Only inspect CLI diagnostics, never the model's answer or paper contents.
     failure = [e for e in events if e.get("type") in ("error", "turn.failed")]
     message = (json.dumps(failure, ensure_ascii=False) + " " + stderr).lower()
+    if "disk quota exceeded" in message:
+        return False
     return any(marker in message for marker in (
         "usage_limit_reached", "usage limit", "insufficient_quota", "quota exceeded",
         "exceeded your current quota", "no remaining credits", "out of credits",
-        "credit balance is too low", "额度已用完", "已达到使用上限", "额度不足"))
+        "credit balance is too low", "usage_limit_exceeded", "quota_exhausted", "额度已用完", "已达到使用上限", "额度不足"))
 
 
 class Abort:
-    """The first fatal interruption cancels every local, uncommitted block."""
+    """A fatal interruption cancels computations, never a validated report."""
     def __init__(self, owner=None):
         self.owner = owner
         self.reason = ""
@@ -97,13 +100,20 @@ class Abort:
 
 
 class SessionError(Exception):
-    pass
+    """An error category that is safe to store in the database."""
+
+
+class CLIError(Exception):
+    """Distinguish an incomplete model stream from a malformed label."""
 
 
 def run_cli(exe, prompt, folder, attempt, abort, report):
     if abort():
         raise SessionError(abort())
     output = folder / f"answer-{attempt}.jsonl"
+    # A retry of the same step must produce its own output, even if the failed
+    # CLI left a complete-looking file behind before its stream disconnected.
+    output.unlink(missing_ok=True)
     event = folder / f"events-{attempt}.jsonl"
     stderr = folder / f"stderr-{attempt}.log"
     cmd = [exe, "exec", "--no-subagents", "--no-read-memories", "--ephemeral",
@@ -157,20 +167,16 @@ def run_cli(exe, prompt, folder, attempt, abort, report):
             raise SessionError(abort())
         failures = [e for e in events if e.get("type") in ("error", "turn.failed")]
         message = (json.dumps(failures, ensure_ascii=False) + " " + diagnostic).lower()
-        if any(k in message for k in ("not logged in", "unauthorized", "authentication failed",
-                                      "invalid_api_key", "invalid api key", "please run codex login",
-                                      "token_expired", "refresh_token_reused", "model_not_found",
-                                      "unsupported model", "unknown option", "unexpected argument",
-                                      "未登录", "登录已过期")):
-            raise SessionError("请检查模型登录或配置")
-        # One interrupted session does not invalidate other workers' claims.
-        raise ValueError(f"会话未正常完成，退出码 {proc.returncode}")
+        kind = policy.kind_of_cli_error(message)
+        if kind in ("login", "configuration", "storage"):
+            raise SessionError(kind)
+        raise CLIError(kind)
     if any(x.get("item", {}).get("type") in
            ("command_execution", "mcp_tool_call", "file_change", "web_search", "collab_tool_call")
            for x in events):
-        raise SessionError("调用了非标注工具")
+        raise SessionError("configuration")
     if not output.is_file():
-        raise ValueError("会话没有生成结果文件")
+        raise CLIError("missing_output")
     answer = output.read_bytes()
     require(answer.strip(), "会话结果文件为空")
     return answer
@@ -183,7 +189,10 @@ def session(exe, ticket, service, raw, abort):
         if abort():
             raise SessionError(abort())
         require(re.fullmatch("[a-f0-9]{32}", ticket["claim"]), "领取号格式无效")
-        folder = LOCAL / ticket["claim"]
+        root = LOCAL / "inflight"
+        require(not root.is_symlink(), "临时任务目录无效")
+        root.mkdir(mode=0o700, exist_ok=True)
+        folder = root / ticket["claim"]
         folder.mkdir(parents=True, exist_ok=False, mode=0o700)
         save(folder / "ticket.json", dump(dict(workspace=service.name, **ticket)))
         b = ticket["batch"]
@@ -191,24 +200,42 @@ def session(exe, ticket, service, raw, abort):
         rows = inputs(b, service.m, raw)
 
         def call(prompt):
-            return run_cli(exe, prompt, folder, rep["calls"]+1, abort, rep)
+            attempt = rep["calls"] + 1
+            try:
+                return run_cli(exe, prompt, folder, attempt, abort, rep)
+            except CLIError as exc:
+                if str(exc) not in policy.TEMPORARY:
+                    raise
+                # A transient failure gets one retry of the same step and same lease.
+                # The scheduler must renew ownership before authorizing that retry.
+                abort.wait_for_retry(str(exc))
+                return run_cli(exe, prompt, folder, attempt, abort, rep)
 
         rep["items"] = annotate(rows, call)
-    except (ValueError, TimeoutError, KeyError, TypeError) as exc:
-        rep.update(error=str(exc)[:120], batch_only=True)
+    except CLIError as exc:
+        rep.update(error=str(exc), batch_only=True)
+    except TimeoutError:
+        rep.update(error="timeout", batch_only=True)
+    except (ValueError, KeyError, TypeError):
+        rep.update(error="invalid_labels", batch_only=True)
     except SessionError as exc:
-        rep["error"] = str(exc)
-    except Exception as exc:
-        rep["error"] = "本地执行失败 " + type(exc).__name__
+        reason = str(exc)
+        rep.update(error=reason, batch_only=reason in ("stale", "device_offline"))
+    except OSError:
+        rep["error"] = "storage"
+    except Exception:
+        rep["error"] = "local_error"
     rep["seconds"] = round(time.monotonic()-start, 1)
     return rep
 
 
 def cleanup_receipts(ticket, workspace):
-    """Only remove known files of a confirmed, locally created success."""
+    """Remove only the known, ticket-matched scratch files in this version’s private tree."""
     claim = ticket["claim"]
-    folder = LOCAL / claim
+    folder = LOCAL / "inflight" / claim
     try:
+        if folder.parent.is_symlink():
+            return False
         if not re.fullmatch("[a-f0-9]{32}", claim) or folder.is_symlink():
             return False
         record = folder / "ticket.json"
@@ -225,199 +252,497 @@ def cleanup_receipts(ticket, workspace):
 
 
 class Slot:
-    """An expired ticket stops its own model, not the whole machine."""
-    def __init__(self, ticket, abort):
+    """Only the scheduler may release a retry after checking this particular lease."""
+    def __init__(self, ticket, abort, lane, probe):
         self.ticket = ticket
         self.abort = abort
-        self.lost = threading.Event()
+        self.lane = lane
+        self.probe = probe
+        self.interrupted = ""
+        self.retry_kind = ""
+        self.retry_at = 0
+        self.ready = threading.Event()
 
     def __call__(self):
-        return self.abort() or ("stale" if self.lost.is_set() else "")
+        return self.interrupted or self.abort()
 
     def set(self, reason):
         self.abort.set(reason)
 
+    def wait_for_retry(self, kind):
+        self.ready.clear()
+        self.retry_at = time.monotonic() + policy.RETRY_DELAY
+        self.retry_kind = kind
+        while not self.ready.wait(.2):
+            if self():
+                raise SessionError(self())
+        if self():
+            raise SessionError(self())
 
-def schedule(service, args, exe):
-    stop = LOCAL / ("STOP-" + args.device)
-    abort = Abort(args.owner_pid)
-    halt = threading.Event()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: abort.set("interrupted"))
-    issued = completed = failed = requeued = 0
-    pending = {}
-    active = {}
-    exhausted = False
-    reason = ""
-    next_beat = time.monotonic() + HEARTBEAT
 
-    def blocked():
-        return halt.is_set() or stop.exists() or bool(abort())
+def clean_interrupted():
+    """Run under the same exclusive lock as scheduling, never inside an active worker."""
+    root = LOCAL / "inflight"
+    if root.is_dir() and not root.is_symlink():
+        for folder in root.iterdir():
+            if folder.is_symlink() or not re.fullmatch("[a-f0-9]{32}", folder.name):
+                continue
+            record = folder / "ticket.json"
+            if not record.is_file() or record.is_symlink():
+                continue
+            try:
+                data = json.loads(record.read_bytes())
+                if data.get("claim") == folder.name:
+                    name = data.pop("workspace")
+                    cleanup_receipts(data, name)
+            except (AttributeError, OSError, ValueError, KeyError):
+                continue
+    outbox = LOCAL / "outbox"
+    if outbox.is_dir() and not outbox.is_symlink():
+        for path in outbox.glob(".staging-*"):
+            if path.is_file() and not path.is_symlink() and re.fullmatch(r"\.staging-[a-z0-9_]{8}", path.name):
+                path.unlink()
 
-    def update(phase):
-        save(LOCAL / "run-state.json", dump(dict(
-            pid=os.getpid(), workspace=service.name, phase=phase, issued=issued,
-            completed=completed, failed=failed, requeued=requeued, reason=reason)))
 
-    def network_state(waiting):
-        nonlocal next_beat
-        if waiting:
-            print("连接中断，暂停领取，最多等待 5 分钟。", flush=True)
-            update("waiting")
-        else:
-            print("已恢复连接。", flush=True)
-            next_beat = 0
-            update("draining" if blocked() else "running")
+def flush_pending(attach=None, *, only=None):
+    """Scheduler lock required. A crash recovery pass never makes a new claim."""
+    clean_interrupted()
+    services = {}
+    unmatched = False
+    assigned = entries() if (LOCAL / "outbox").exists() else {}
+    for data in policy.deliveries(LOCAL):
+        name = data["workspace"]
+        ticket = data["report"]["ticket"]
+        if only is not None and name != only:
+            continue
+        if name not in assigned:
+            unmatched = True
+            continue
+        service = services[name][0] if name in services else Database(name)
+        if service.device != data["device"] or sha(service.token.encode()) != data["credential"]:
+            unmatched = True
+            continue
+        if name not in services:
+            if attach:
+                attach(service)
+            services[name] = (service, service.snapshot())
+        state = services[name][1]
+        status = policy.replay(data, service, state)
+        policy.retire(LOCAL, ticket["claim"], status)
+        print(f"{name}/{ticket['batch']}  补交核对 {status}", flush=True)
+    if unmatched and attach is None:
+        raise ValueError("部分待提交记录不属于当前接入配置，已保留，未发送。")
 
-    def renew_if_due():
-        nonlocal next_beat
-        if not active or abort() or time.monotonic() < next_beat:
+
+class Scheduler:
+    """One run budget and one device breaker across all workspaces and outages."""
+    def __init__(self, service, args, exe):
+        self.service = service
+        self.args = args
+        self.exe = exe
+        self.stop = LOCAL / ("STOP-" + args.device)
+        self.abort = Abort(args.owner_pid)
+        self.halt = threading.Event()
+        self.issued = self.completed = self.failed = self.requeued = 0
+        self.reason = ""
+        self.pending = {}
+        self.active = {}
+        self.unresolved = set()
+        self.eligibility = {}
+        self.breaker = policy.Breaker()
+        self.waiting = self.offline = self.deadline_hit = False
+        self.last_beat = time.time()
+        self.next_beat = time.monotonic() + HEARTBEAT
+        self.last_ui = None
+        self.attach(service)
+
+    def attach(self, service):
+        service.on_wait = self.network_state
+        service.on_outage = self.outage
+        # Finish or recover a reservation already sent even after Stop. When the
+        # grace period expires, explicit Stop also ends unattended reconnects.
+        service.cancel_wait = lambda: bool(self.abort()) or (self.offline and self.stop.exists()) or (
+            self.deadline_reached() and (self.offline or not self.active))
+
+    def deadline_reached(self):
+        # Absolute local wall-clock cutoff, including time asleep. Once closed,
+        # this run cannot reopen if a clock correction moves the time back.
+        if self.args.deadline is not None and time.time() >= self.args.deadline:
+            self.deadline_hit = True
+        return self.deadline_hit
+
+    def blocked(self):
+        return self.halt.is_set() or self.stop.exists() or bool(self.abort()) or self.deadline_reached()
+
+    def limit(self):
+        return self.args.blocks is not None and self.issued >= self.args.blocks
+
+    def update(self, phase=None):
+        until = self.breaker.until
+        if phase is None:
+            if self.offline:
+                phase = "offline"
+            elif self.waiting:
+                phase = "waiting"
+            elif self.blocked():
+                phase = "draining"
+            elif until is not None:
+                phase = "cooldown"
+            elif any(s.retry_kind for s in self.active.values()):
+                phase = "model_wait"
+            elif self.breaker.round:
+                phase = "probe"
+            else:
+                phase = "running"
+        payload = dict(pid=os.getpid(), workspace=self.service.name, phase=phase, issued=self.issued,
+                       completed=self.completed, failed=self.failed, requeued=self.requeued,
+                       reason=self.reason, probe=self.breaker.round)
+        if until is not None:
+            payload["retryAt"] = int(time.time() + max(0, until - time.monotonic()) + .99)
+        if payload == self.last_ui:
             return
-        slots = [slot for slot in active.values() if not slot.lost.is_set()]
+        try:
+            save(LOCAL / "run-state.json", dump(payload))
+            self.last_ui = payload
+        except OSError:
+            self.halt.set()
+            self.reason = "storage"
+            print("无法写入本机任务状态，停止领取。", flush=True)
+
+    def network_state(self, waiting):
+        self.waiting = waiting
+        if waiting:
+            print("连接中断，暂停领取，短时重试窗口为 5 分钟。", flush=True)
+        else:
+            self.offline = False
+            self.next_beat = 0
+            print("服务器已恢复，核对在途任务。", flush=True)
+        self.update()
+
+    def outage(self):
+        if self.blocked():
+            return False
+        self.offline = True
+        # Do not tie up work indefinitely while this device is unreachable.
+        # A report already staged by a worker keeps its original success payload.
+        for slot in self.active.values():
+            slot.interrupted = "device_offline"
+        print("长时间断网，停止在途计算，不再持续续期。联网后自动恢复。", flush=True)
+        self.update()
+        return True
+
+    def renew(self, force=False):
+        if not self.active or self.abort():
+            return
+        # macOS monotonic time can pause in sleep. Also check elapsed wall time
+        # after wake; the authority for lease expiry remains the database clock.
+        if not force and time.monotonic() < self.next_beat and abs(time.time()-self.last_beat) < HEARTBEAT:
+            return
+        slots = [s for s in self.active.values() if not s.interrupted]
         if slots:
-            renewed = service.heartbeat(slot.ticket for slot in slots)["renewed"]
+            result = self.service.heartbeat(s.ticket for s in slots)
             for slot in slots:
-                if slot.ticket["batch"] not in renewed:
-                    slot.lost.set()
-        next_beat = time.monotonic() + HEARTBEAT
+                if not slot.interrupted and slot.ticket["batch"] not in result["renewed"]:
+                    slot.interrupted = "stale"
+        self.last_beat = time.time()
+        self.next_beat = time.monotonic() + HEARTBEAT
 
-    def enter():
-        service.on_wait = network_state
-        # An unanswered reservation may already be committed. Recover it even after Stop.
-        service.cancel_wait = lambda: bool(abort())
-        state = service.snapshot()
-        # A red block is eligible only with its original claim. A newly red claim
-        # cannot re-enter the queue on this run, even if another device reported it.
-        retry = {b:t["claim"] for b,t in state["tasks"].items() if t["status"] == "error"}
-        target = None
-        if args.replace_block is not None:
-            old = state["tasks"].get(args.replace_block)
-            require(old and old["status"] == "done", "请指定一个已完成块的编号")
-            target = (args.replace_block, old["claim"])
-        return retry, target
+    def permit_retries(self):
+        retries = [s for s in self.active.values() if s.retry_kind and not s()]
+        due = [s for s in retries if time.monotonic() >= s.retry_at]
+        if due:
+            self.renew(force=True)
+            for slot in due:
+                slot.retry_kind = ""
+                slot.ready.set()
+        return bool(retries)
 
-    def execute(slot, raw):
-        report = session(exe, slot.ticket, service, raw, slot)
-        if report.get("error") and not report.get("batch_only") and not slot.lost.is_set():
-            halt.set()
+    def execute(self, service, slot, raw):
+        report = session(self.exe, slot.ticket, service, raw, slot)
+        if "items" in report:
+            try:
+                policy.stage(LOCAL, service, report)
+            except (OSError, ValueError):
+                # Send the validated result from memory if still possible. Never
+                # discard it or keep claiming when the local disk has failed.
+                self.reason = "storage"
+                self.halt.set()
+        elif not report.get("batch_only"):
+            self.halt.set()
+        if (LOCAL / "inflight" / slot.ticket["claim"]).exists():
+            if not cleanup_receipts(slot.ticket, service.name):
+                print("本机临时回执清理未完成，请检查日志目录。", flush=True)
         return report
 
-    update("running")
-    remaining = []
-    unresolved = set()
-    with jobs.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        try:
-            eligible, replacement = enter()
-            assigned = entries()
-            if not replacement and len(assigned) > 1 and not blocked():
-                spaces = service.recover(lambda timeout: listing(min(8,timeout)))
-                order = [s["name"] for s in spaces if s["name"] in assigned and not s.get("issue")]
-                if service.name in order:
-                    start = order.index(service.name)
-                    remaining = order[start+1:] + order[:start]
+    def accept(self, tickets, probe):
+        if probe:
+            assert len(tickets) == 1 and not self.pending
+            self.breaker.begin_probe()
+        self.issued += len(tickets)
+        occupied = {s.lane for s in self.active.values()}
+        lanes = (i for i in range(self.args.workers) if i not in occupied)
+        slots = [Slot(t, self.abort, next(lanes), probe) for t in tickets]
+        for slot in slots:
+            self.active[slot.ticket["claim"]] = slot
+        self.update()
+        for slot in slots:
+            t = slot.ticket
+            self.renew()
+            raw = None if slot() else self.service.download(t)
+            self.renew()
+            if raw is None and not slot():
+                slot.interrupted = "stale"
+            print(f"{self.service.name}/{t['batch']}  已领取", flush=True)
+            self.pending[self.pool.submit(self.execute, self.service, slot, raw)] = slot
+            del raw
 
-            while True:
-                renew_if_due()
-                slots = args.workers - len(pending)
-                if args.blocks is not None:
-                    slots = min(slots, args.blocks-issued)
-                if not blocked() and not exhausted and slots > 0:
-                    tickets = service.reserve(slots, blocked, eligible, replacement)
-                    if not tickets:
-                        exhausted = True
-                    else:
-                        issued += len(tickets)
-                        for t in tickets:
-                            active[t["claim"]] = Slot(t, abort)
-                        update("running")
-                        for t in tickets:
-                            slot = active[t["claim"]]
-                            renew_if_due()
-                            raw = None if slot() else service.download(t)
-                            renew_if_due()
-                            if raw is None and not abort():
-                                slot.lost.set()
-                            print(f"{service.name}/{t['batch']}  已领取", flush=True)
-                            pending[pool.submit(execute, slot, raw)] = slot
-                            del raw
-                if not pending:
-                    if exhausted and remaining and not blocked() and (args.blocks is None or issued < args.blocks):
-                        service = Database(remaining.pop(0))
-                        update("running")
-                        print(f"继续领取工作区 {service.name}", flush=True)
-                        eligible, replacement = enter()
-                        exhausted = False
-                        next_beat = time.monotonic() + HEARTBEAT
-                        continue
-                    break
-                ready, _ = jobs.wait(pending, timeout=max(.2, next_beat-time.monotonic()),
-                                     return_when=jobs.FIRST_COMPLETED)
-                if not ready:
+    def settle(self, future):
+        slot = self.pending[future]
+        report = future.result()
+        t = slot.ticket
+        self.renew()
+        if slot.interrupted == "stale" and "items" not in report:
+            status = "stale"
+        else:
+            # Never override a valid output with another slot's quota interruption.
+            status = self.service.finish(report)
+        del self.pending[future], self.active[t["claim"]]
+        key = (self.service.name, t["batch"])
+        self.unresolved.discard(key)
+        reason = report.get("error", "")
+        print(f"{key[0]}/{key[1]}  {status}  {reason}", flush=True)
+        if status == "done":
+            self.completed += 1
+        elif status == "pending":
+            self.requeued += 1
+            self.unresolved.add(key)
+        else:
+            self.failed += 1
+        if "items" in report:
+            try:
+                policy.retire(LOCAL, t["claim"], status)
+            except OSError:
+                self.reason = "storage"
+                self.halt.set()
+        if reason and not report.get("batch_only"):
+            self.halt.set()
+            if not self.reason:
+                self.reason = reason if reason in ("configuration", "storage", "local_error") else "error"
+        elif status != "stale" and reason != "device_offline":
+            before = self.breaker.until
+            self.breaker.observe(key, slot.lane, reason, slot.probe)
+            if self.breaker.stopped:
+                self.reason = "circuit_open"
+                self.halt.set()
+            elif self.breaker.until and not before:
+                print("连续失败或模型服务异常，暂停领取 5 分钟，随后单 Agent 试领。", flush=True)
+            elif slot.probe and status == "done":
+                print("试领成功，恢复原并行数。", flush=True)
+        elif slot.probe:
+            # A lost lease says nothing about model health. Repeat the probe,
+            # without consuming an additional failed recovery round.
+            self.breaker.round -= 1
+            self.breaker.until = time.monotonic()
+        self.update()
+
+    def available(self, state, name=None):
+        """Use a fresh authenticated snapshot for end-of-route decisions, never dashboard cache."""
+        eligible = self.eligibility[name or self.service.name]
+        running = normal_running = retries = fresh = False
+        for b, t in state["tasks"].items():
+            if t["status"] == "running":
+                if t["until"] > state["now"]:
+                    running = True
+                    normal_running |= not t.get("failures")
+                else:
+                    retries |= not t.get("failures")
+            elif t["status"] == "pending":
+                if not t.get("failures"):
+                    fresh = True
+                else:
+                    retries = True
+            elif t["status"] == "error" and eligible.get(b) == t["claim"]:
+                retries = True
+        return fresh or (retries and not normal_running), running
+
+    def pause(self, seconds):
+        deadline = time.monotonic() + seconds
+        while not self.blocked():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(.25, left))
+
+    def process(self, state):
+        name = self.service.name
+        eligible = self.eligibility.setdefault(name, {
+            b: t["claim"] for b, t in state["tasks"].items() if t["status"] == "error"
+        })
+        # If the reply to the last claim is lost, a read-only snapshot can
+        # identify newly assigned tickets without issuing another POST after Stop.
+        known = {t["claim"] for t in state["tasks"].values() if t.get("claim")}
+        replacement = None
+        if self.args.replace_block:
+            old = state["tasks"].get(self.args.replace_block)
+            require(old and old["status"] == "done", "请指定一个已完成块的编号")
+            replacement = (self.args.replace_block, old["claim"])
+        exhausted = False
+        while True:
+            self.renew()
+            # Process every available report before filling any new slots.
+            ready = [f for f in self.pending if f.done()]
+            if ready:
+                for future in sorted(ready, key=lambda f: "items" not in f.result()):
+                    self.settle(future)
+                exhausted = False
+                continue
+            retrying = self.permit_retries()
+            self.update()
+            free = self.args.workers - len(self.pending)
+            if self.args.blocks is not None:
+                free = min(free, self.args.blocks - self.issued)
+            probe = self.breaker.until is not None
+            if probe or self.breaker.round:
+                free = min(1, free) if not self.pending else 0
+            if free > 0 and not exhausted and not retrying and not self.blocked():
+                if probe:
+                    if not self.available(self.service.snapshot())[0]:
+                        break
+                    self.pause(max(0, self.breaker.until-time.monotonic()))
+                    if self.blocked():
+                        break
+                try:
+                    policy.check_storage(LOCAL)
+                except OSError:
+                    self.halt.set()
+                    self.reason = "storage"
+                    self.update()
                     continue
-                for future in list(pending):
-                    if not future.done():
-                        continue
-                    slot = pending[future]
-                    report = future.result()
-                    t = slot.ticket
-                    renew_if_due()
-                    status = "stale" if slot.lost.is_set() else service.finish(report, abort())
-                    del pending[future], active[t["claim"]]
-                    # A completion can unlock the retry queue, including our own first failure.
-                    exhausted = False
-                    print(f"{service.name}/{t['batch']}  {status}  {abort() or report.get('error','')}", flush=True)
-                    key = (service.name, t["batch"])
-                    unresolved.discard(key)
-                    if status == "done":
-                        completed += 1
-                        if not cleanup_receipts(t, service.name):
-                            print(f"{service.name}/{t['batch']}  已提交，请检查本机回执目录", flush=True)
-                    else:
-                        if status == "pending":
-                            requeued += 1
-                            unresolved.add(key)
-                        else:
-                            failed += 1
-                        if status != "stale" and report.get("error") and not report.get("batch_only"):
-                            halt.set()
-                            reason = "error"
-                    update("draining" if blocked() else "running")
-                del ready, future, report
-        except (NetworkTimeout, NetworkError) as exc:
-            if not abort():
-                abort.set("network_timeout")
+                tickets = self.service.reserve(free, self.blocked, eligible, replacement)
+                if tickets is None:
+                    check = self.service.snapshot(timeout=6)
+                    if self.waiting:
+                        self.network_state(False)
+                    tickets = [dict(t, batch=b) for b, t in check["tasks"].items()
+                               if t["status"] == "running" and t["device"] == self.service.device
+                               and t["claim"] not in known and t["until"] > check["now"]]
+                    require(len(tickets) <= min(64, free), "无法核对最后一批已领取任务，请检查是否重复使用设备。")
+                if tickets:
+                    known.update(t["claim"] for t in tickets)
+                    self.accept(tickets, probe)
+                    continue
+                exhausted = True
+            if not self.pending:
+                break
+            jobs.wait(self.pending, timeout=.4, return_when=jobs.FIRST_COMPLETED)
+
+    def select(self, name):
+        if self.service.name != name:
+            self.service = Database(name)
+            self.attach(self.service)
+            self.update()
+        return self.service.snapshot()
+
+    def work(self):
+        self.update("running")
+        if any((LOCAL / "outbox").glob("*.json")):
+            self.update("delivering")
+        first = self.service.name
+        single = self.args.current_only or self.args.replace_block is not None
+        flush_pending(self.attach, only=first if single else None)
+        order = [first]
+        assigned = entries()
+        if not single and len(assigned) > 1 and not self.blocked():
+            spaces = self.service.recover(lambda timeout: listing(min(8, timeout)))
+            names = [s["name"] for s in spaces if s["name"] in assigned and not s.get("issue")]
+            if first in names:
+                i = names.index(first)
+                order = names[i:] + names[:i]
+        for i, name in enumerate(order):
+            if self.blocked() or self.limit():
+                return
+            if i:
+                print(f"继续领取工作区 {name}", flush=True)
+            self.process(self.select(name))
+        # Once around for a fixed budget. In continuous mode, wait for outstanding
+        # leases and revisit returned work without refreshing red-ticket eligibility.
+        if self.args.blocks is not None:
+            return
+        while not self.blocked():
+            running = False
+            previous = self.issued
+            for name in order:
+                if self.blocked():
+                    return
+                # Polling an idle workspace must not change the UI selection.
+                service = Database(name)
+                self.attach(service)
+                state = service.snapshot()
+                available, active = self.available(state, name)
+                running |= active
+                if available and not self.blocked():
+                    self.service = service
+                    self.update()
+                    self.process(state)
+            if previous != self.issued:
+                continue
+            if not running:
+                break
+            self.update("revisit")
+            self.pause(policy.REVISIT)
+
+    def run(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: self.abort.set("interrupted"))
+        with jobs.ThreadPoolExecutor(max_workers=self.args.workers) as pool:
+            self.pool = pool
+            try:
+                self.work()
+            except (NetworkTimeout, NetworkError) as exc:
+                if not self.active and self.deadline_reached() and not self.abort():
+                    self.reason = "deadline"
+                else:
+                    self.abort.set("stopped" if self.stop.exists() else "network_timeout")
+                self.failed += len(self.active)
                 print(str(exc), flush=True)
-            failed += len(active)
-        except BaseException:
-            abort.set("sync_error")
-            for slot in active.values():
-                if not slot.lost.is_set():
-                    try:
-                        service.finish(dict(ticket=slot.ticket), abort())
-                    except Exception:
-                        pass
-            reason = abort()
-            failed += len(active)
-            update("finished")
-            raise
-    if abort():
-        reason = "quota" if abort() == "quota_exhausted" else abort()
-    if not reason:
-        reason = "stopped" if blocked() else ("empty" if exhausted else "limit")
-    update("finished")
-    print(f"本机共领取 {issued} 块，完成 {completed} 块，首次失败回队 {requeued} 次，未完成 {failed} 块。")
-    return int(failed > 0 or bool(abort()) or bool(reason == "error") or (reason == "limit" and bool(unresolved)))
+            except BaseException as exc:
+                reason = "access" if isinstance(exc, AccessDenied) else (
+                    "storage" if isinstance(exc, OSError) else "sync_error")
+                self.abort.set(reason)
+                self.reason = self.abort()
+                self.failed += len(self.active)
+                self.update("finished")
+                raise
+        if self.abort():
+            self.reason = "quota" if self.abort() == "quota_exhausted" else self.abort()
+        if not self.reason:
+            if self.halt.is_set() or self.stop.exists():
+                self.reason = "stopped"
+            elif self.deadline_reached():
+                self.reason = "deadline"
+            else:
+                self.reason = "limit" if self.limit() else "empty"
+        self.update("finished")
+        print(f"本机共领取 {self.issued} 块，完成 {self.completed} 块，首次失败回队 {self.requeued} 次，未完成 {self.failed} 块。")
+        return int(self.failed > 0 or self.reason not in ("stopped", "limit", "empty", "deadline")
+                   or (self.reason == "limit" and bool(self.unresolved)))
+
+
+def schedule(service, args, exe):
+    return Scheduler(service, args, exe).run()
 
 
 def main():
     p = argparse.ArgumentParser(description="默认只读查询服务器工作区")
-    p.add_argument("--workspace", default=YEAR, help="起始工作区，自动接续后续工作区")
+    p.add_argument("--workspace", default=YEAR, help="选择工作区，默认允许跨区")
     p.add_argument("--workers", type=int, default=CONFIG["default_workers"])
     p.add_argument("--device", help="设备代号")
     p.add_argument("--owner-pid", type=int, help=argparse.SUPPRESS)
     stop = p.add_mutually_exclusive_group()
     stop.add_argument("--blocks", type=int, help="本机本次合计领取上限")
-    stop.add_argument("--until-empty", action="store_true")
+    stop.add_argument("--deadline", type=int, help="跨区领取截止时刻（Unix 秒），到点只收尾")
+    stop.add_argument("--until-empty", action="store_true", help="持续跨区领取")
+    stop.add_argument("--current-only", action="store_true", help="仅在所选工作区领取，不跨区")
     stop.add_argument("--replace-block", metavar="BLOCK", help="只重标指定的已完成块，校验通过后替换同名结果")
     p.add_argument("--execute", action="store_true")
     a = p.parse_args()
@@ -432,6 +757,8 @@ def main():
         print(a.workspace, CONFIG["model"], CONFIG["effort"], "并发上限", a.workers)
         print(f"已完成 {space['done']} / {space['blocks']} 块，异常 {space['errors']} 块。")
         return 0
+    if "AI4S_SCHEDULER_FD" not in os.environ:
+        require(a.deadline is None or a.deadline > time.time(), "截止时间已到，请设置未来的领取截止时间。")
     service = Database(a.workspace, a.device)
     a.device = service.device
     require(a.owner_pid is None or a.owner_pid > 1, "应用进程号无效")
@@ -445,7 +772,7 @@ def main():
             check_login(exe)
             (LOCAL / ("STOP-" + a.device)).unlink(missing_ok=True)
             save(INFO, dump(dict(device=a.device, workers=a.workers, batches=a.blocks,
-                                 pid=os.getpid(), workspace=a.workspace)))
+                                 pid=os.getpid(), workspace=a.workspace, currentOnly=a.current_only, deadline=a.deadline)))
         return schedule(service, a, exe)
 
 

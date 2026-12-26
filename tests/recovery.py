@@ -37,6 +37,8 @@ sys.path.insert(0, 'scripts')
 import dbclient, run
 dbclient.RECOVERY_SECONDS={timeout}
 run.HEARTBEAT=.15
+dbclient.RETRY_SECONDS=.06
+dbclient.RETRY_MAX=.16
 sys.exit(run.main())
 """
     with sp.Popen([sys.executable, "-B", "-c", code, "--workspace", c.ws, "--execute", "--workers", "2",
@@ -83,7 +85,7 @@ def test_stop(db,port,proxy):
             assert details["reason"]=="stopped" and details["issued"]==details["completed"]==1,details
             assert scalar(db,"select count(*) from requests where ws=%s",name)==1
             assert scalar(db,"select count(*) from tasks where ws=%s and state='pending'",name)==1
-            assert not list(c.local.glob("*/ticket.json"))
+            assert not list(c.local.glob("inflight/*/ticket.json"))
             assert not proxy.drop
     print("PASS  本机互斥、停止领取、领取回执遗失后仍能找回任务并完成收尾")
 
@@ -94,15 +96,29 @@ def test_timeout(db,port,proxy):
             proxy.fail={action}
             try:
                 with fast_run(c, timeout=.7) as proc:
+                    wait_until(lambda:state(c).get("phase")=="offline")
+                    assert proc.poll() is None
+                    assert not scalar(db,"select count(*) from results where ws=%s",name)
+                    assert scalar(db,"select count(*) from requests where ws=%s",name)==int(action=="finish")
+                    assert len(list((c.local/"outbox").glob("*.json")))==(2 if action=="finish" else 0)
+                    assert not list(c.local.glob("inflight/*/ticket.json"))
+                    if action=="snapshot":
+                        c.call("worker","stop")
+                    else:
+                        proxy.fail.clear()
                     output=proc.communicate(timeout=15)[0].decode()
-                    assert proc.returncode==1 and "连接中断" in output,output
-                assert state(c)["reason"]=="network_timeout"
-                assert not scalar(db, "select count(*) from results where ws=%s",name)
-                assert scalar(db, "select count(*) from requests where ws=%s",name)==int(action=="finish")
-                assert len(list(c.local.glob("*/ticket.json")))==(2 if action=="finish" else 0)
+                    assert "连接中断" in output,output
+                    if action=="snapshot":
+                        assert state(c)["reason"]=="stopped" and not scalar(db,
+                            "select count(*) from requests where ws=%s",name)
+                    else:
+                        assert proc.returncode==0 and state(c)["completed"]==2,output
+                        assert not list((c.local/"outbox").glob("*.json"))
+                        assert scalar(db,"select count(*) from results where ws=%s",name)==2
+                        assert len(list(c.local.glob("started-*")))==2
             finally:
                 proxy.fail.clear()
-    print("PASS  连接持续超时停机，未获提交确认时保留回执，不切回 Git")
+    print("PASS  长时间断网可停止，未获确认时保存合格结果，恢复后仅补交一次")
 
 
 def test_errors(db,port):

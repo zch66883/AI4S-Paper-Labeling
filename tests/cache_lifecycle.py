@@ -1,4 +1,4 @@
-"""Success-only cleanup tests and runtime boundary checks. No external network."""
+"""Ticket-scoped cleanup tests and runtime boundary checks. No external network."""
 import ast
 import json
 from pathlib import Path
@@ -15,6 +15,8 @@ import run
 
 
 def test_local(root):
+    root = root / "inflight"
+    root.mkdir()
     for case in ("success", "mismatch", "foreign", "link", "recordlink"):
         t = dict(batch="001", claim=uuid.uuid4().hex)
         name = "sandbox"
@@ -43,7 +45,7 @@ def test_local(root):
             record.symlink_to(root/"record")
             assert not run.cleanup_receipts(t, name) and answer.is_file()
     assert not run.cleanup_receipts({"claim":"../outside"}, "sandbox")
-    print("PASS  成功后仅清理对应回执，保留其他工作区、陌生文件和软链接目标")
+    print("PASS  清理本次临时回执，保留其他工作区、陌生文件和软链接目标")
 
 
 def test_resources(root):

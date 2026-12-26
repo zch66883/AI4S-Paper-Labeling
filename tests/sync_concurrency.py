@@ -45,7 +45,7 @@ def run_clients(db, port, directory):
         assert scalar(db,"SELECT count(*) FROM tasks WHERE ws=%s AND state='done'",name)==36
         for c in clients:
             c.clean()
-            assert not list(c.local.glob("*/ticket.json"))
+            assert not list(c.local.glob("inflight/*/ticket.json"))
         print(f"PASS  4 台模拟 Mac 并行数 1、3、4、8，共 36 块无重复，期间看板读取 {reads} 次")
 
 

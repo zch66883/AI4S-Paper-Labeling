@@ -35,7 +35,7 @@ with TemporaryDirectory() as td:
             assert name not in {row['name'] for row in rows}, 'synthetic workspace exposed in dashboard'
             status=run('scripts/run.py','--workspace',name,'--device','test-0','--workers','4','--blocks','4','--execute')
             print(status.strip().splitlines()[-1],flush=True)
-            assert not any((d/'.local').glob('*/ticket.json'))
+            assert not any((d/'.local').glob('inflight/*/ticket.json'))
             proc.stdin.write('verified\n')
             proc.stdin.flush()
             print(proc.stdout.read().strip())

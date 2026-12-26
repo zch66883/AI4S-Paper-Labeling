@@ -66,6 +66,7 @@ class Replies:
         self.app = app
         self.drop = set()
         self.fail = set()
+        self.always_drop = set()
         self.log = []
 
     async def __call__(self, scope, receive, send):
@@ -77,9 +78,9 @@ class Replies:
             await send({"type": "http.response.start", "status": 503, "headers": []})
             await send({"type": "http.response.body", "body": b""})
             return
-        if action not in self.drop:
+        if action not in self.drop and action not in self.always_drop:
             return await self.app(scope, receive, send)
-        self.drop.remove(action)
+        self.drop.discard(action)
         messages = []
         async def record(message):
             messages.append(message)
@@ -136,7 +137,7 @@ class Client:
         self.bin.mkdir()
         os.symlink(sys.executable, self.bin / "python3")
         (self.root / "scripts").mkdir()
-        for script in ["common", "tunnel", "portal", "dbclient", "monitor", "validate", "run", "worker", "claim"]:
+        for script in ["common", "tunnel", "portal", "dbclient", "monitor", "validate", "run", "worker", "claim", "resilience"]:
             src = (ROOT / "scripts" / (script + ".py")).read_text()
             if script == "tunnel":
                 assert "PORT = 18080" in src
@@ -204,7 +205,7 @@ def lifecycle(db, port, proxy):
             summary = c.run("--blocks", "4", "--workers", "4")
             assert "完成 4 块" in summary and "连接中断" in summary and not proxy.drop
             assert len(list(c.local.glob("started-*"))) == 4
-            assert not list(c.local.glob("*/ticket.json"))
+            assert not list(c.local.glob("inflight/*/ticket.json"))
             assert scalar(db, "SELECT count(*) FROM attempts WHERE ws=%s", w) == 4
             assert scalar(db, "SELECT count(*) FROM results WHERE ws=%s", w) == 4
             assert scalar(db, "SELECT count(*) FROM requests WHERE ws=%s", w) == 1
@@ -217,14 +218,14 @@ def lifecycle(db, port, proxy):
             assert proxy.log == ["snapshot", "claim", "batch", "finish"], proxy.log
             results = db.execute("SELECT dig FROM results WHERE ws=%s AND batch='001'", (w,)).fetchall()
             assert len(results) == 2 and (first,) in results and len(set(results)) == 2
-            assert not list(c.local.glob("*/ticket.json"))
+            assert not list(c.local.glob("inflight/*/ticket.json"))
             c.clean()
             print("PASS re-label with no old object store, previous result downloads or Git commands")
             c.mode("bad11")
             c.run("--replace-block", "001", expected=1)
             assert scalar(db, "SELECT count(*) FROM results WHERE ws=%s AND batch='001'", w) == 2
             assert scalar(db, "SELECT state FROM tasks WHERE ws=%s AND batch='001'", w) == "pending"
-            assert list(c.local.glob("*/ticket.json"))
+            assert not list(c.local.glob("inflight/*/ticket.json"))
             c.mode("bad10")
             c.run("--blocks", "1")
             assert scalar(db, "SELECT count(*) FROM tasks WHERE ws=%s AND state='done'", w) == 4

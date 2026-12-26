@@ -23,11 +23,41 @@ if len(rows)>1:
     assert any(r[1].get("extra")=="sample_title" for r in rows)
     assert any("abstract" not in r[1] for r in rows)
 out = pathlib.Path(argv[argv.index("-o")+1])
-local=out.parents[1]
+local=out.parents[2]
 test=(local/"mode").read_text() if (local/"mode").exists() else ""
 ticket=json.loads((out.parent/"ticket.json").read_bytes())
 attempt=2 if len(rows[0])==3 else 1
 (local/("started-"+str(os.getpid()))).write_text(ticket["batch"])
+if test in ("retry_stale","retry_repair"):
+    mark=local/("tried-"+ticket["batch"]+"-"+str(attempt))
+    if not mark.exists():
+        mark.touch()
+        # A failed process may leave a plausible answer before losing its stream.
+        out.write_text("\n".join(json.dumps(dict(index=i,fixed=["排除"],dynamic=[]))
+                                 for i,*_ in rows)+"\n")
+        print(json.dumps(dict(type="turn.failed",error=dict(message="stream disconnected before completion"))))
+        sys.exit(1)
+    if test=="retry_stale":
+        print(json.dumps(dict(type="turn.completed")))
+        sys.exit(0)
+    if attempt==1:
+        rows=rows[1:]
+if test in ("transient","rate","busy","config"):
+    mark=local/("tried-"+ticket["batch"])
+    if not mark.exists() or test!="transient":
+        mark.touch()
+        reason={"rate":"HTTP 429 too many requests","busy":"503 service unavailable",
+                "transient":"stream disconnected before completion",
+                "config":"model_not_found"}[test]
+        print(json.dumps(dict(type="turn.failed",error=dict(message=reason))))
+        sys.exit(1)
+if test=="quota_mix":
+    if ticket["batch"]=="002":
+        time.sleep(.4)
+        print(json.dumps(dict(type="turn.failed",error=dict(message="usage_limit_reached"))))
+        sys.exit(1)
+    if ticket["batch"]!="001":
+        time.sleep(20)
 if test=="login" or (test=="disconnect" and ticket["batch"]=="001"):
     reason="unauthorized" if test=="login" else "stream disconnected before completion"
     print(json.dumps(dict(type="turn.failed",error=dict(message=reason))))

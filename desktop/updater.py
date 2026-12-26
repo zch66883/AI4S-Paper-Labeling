@@ -115,7 +115,7 @@ def prepare_app(directory, plan):
             "安装包版本或内容不匹配。")
     resources = new / "Contents/Resources/client"
     for component in ("config.json", "scripts/worker.py", "scripts/run.py", "scripts/portal.py",
-                      "scripts/tunnel.py", "scripts/dbclient.py", "scripts/monitor.py", "scripts/validate.py", "scripts/common.py",
+                      "scripts/tunnel.py", "scripts/resilience.py", "scripts/dbclient.py", "scripts/monitor.py", "scripts/validate.py", "scripts/common.py",
                       "rules/标注提示词.md", "rules/补标提示词.md"):
         require((resources/component).is_file(), "安装包缺少客户端组件。")
     config = json.loads((resources / "config.json").read_bytes())
