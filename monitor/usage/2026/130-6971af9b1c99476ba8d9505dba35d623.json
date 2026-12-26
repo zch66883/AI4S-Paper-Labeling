@@ -1,0 +1,15 @@
+{
+  "batch": "130",
+  "model": "gpt-6.3-astra",
+  "effort": "low",
+  "seconds": 105.8,
+  "calls": 1,
+  "usage": {},
+  "count": 500,
+  "device": "node-00829967",
+  "claim": "6971af9b1c99476ba8d9505dba35d623",
+  "started": 1798253926,
+  "ended": 1798254041,
+  "status": "error",
+  "reason": "app_closed"
+}
