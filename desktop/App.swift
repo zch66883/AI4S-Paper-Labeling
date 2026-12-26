@@ -10,6 +10,7 @@ private struct Scheduler: Decodable {
     let batches: Int?
     let currentOnly: Bool?
     let errorsFirst: Bool?
+    let stopOnRefresh: Bool?
     let deadline: TimeInterval?
     let workspace: String
 }
@@ -230,6 +231,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var batches: String
     @Published var mode: ClaimMode
     @Published var errorsFirst = false
+    @Published var stopOnRefresh = false
     @Published var deadline: Date
     @Published var phase: Phase = .missing
     @Published var message = ""
@@ -276,11 +278,12 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     var canStart: Bool { !frozen && !fetching && connected && validation == nil }
     var prioritySummary: String {
         let scope = mode == .current ? "当前工作区" : "各工作区"
-        return "先处理\(scope)已有的异常块，再领取普通块"
+        return "\(scope)内先处理异常块，再领取普通块和回队块"
     }
     var priorityHelp: String {
         "勾选后点「开始标注」，\(prioritySummary)。仅本次生效，未勾选时跳过异常块。"
     }
+    let refreshHelp = "每次新领取前只读取 ChatGPT 周剩余额度。首次记录，之后比上次领取时多就停领，已领任务继续完成。仅本次生效。"
     var scopeDescription: String {
         switch mode {
         case .continuous: return "自动跨工作区领取"
@@ -583,11 +586,13 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             return Feedback(phase.tone, phase.rawValue, detail, phase.symbol)
         }
         let hint: String
-        if errorsFirst {
+        if stopOnRefresh {
+            hint = "每次领取前比较周剩余额度，增加时停领并完成已领任务。"
+        } else if errorsFirst {
             if mode == .fixed, let n = number(batches) {
-                hint = "先处理异常块，再领普通块，合计最多 \(n) 块。"
+                hint = "每区先处理异常块，再领普通块和回队块，合计最多 \(n) 块。"
             } else if mode == .timed {
-                hint = "先处理异常块，再领普通块，按北京时间停领。"
+                hint = "每区先处理异常块，再领普通块和回队块，按北京时间停领。"
             } else {
                 hint = prioritySummary + "。"
             }
@@ -596,7 +601,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         } else if mode == .timed {
             hint = "按北京时间停领，已领的块继续处理并提交。"
         } else {
-            hint = "首次失败排到队尾，默认跳过标红的块。"
+            hint = "首次失败回本区队尾，默认只跳过标红的块。"
         }
         return Feedback(.white, Phase.ready.rawValue, hint, Phase.ready.symbol)
     }
@@ -629,7 +634,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         guard !busy else { return }
         let local = folder.appendingPathComponent(".local")
         guard let info: Scheduler = read(local.appendingPathComponent("scheduler.json")) else {
-            if active { errorsFirst = false }
+            if active { errorsFirst = false; stopOnRefresh = false }
             active = false
             incompleteRun = false
             message = ""
@@ -651,6 +656,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         if running {
             if !wasActive {
                 errorsFirst = info.errorsFirst ?? false
+                stopOnRefresh = info.stopOnRefresh ?? false
                 workers = String(info.workers)
                 if let end = info.deadline {
                     deadline = Date(timeIntervalSince1970:end)
@@ -673,7 +679,11 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                 else if state?.phase == "offline" { message = "持续断网，已停止计算。联网后自动核对并接续。" }
                 else { message = "暂停领取，5 分钟内尝试恢复当前任务。" }
             } else if closing {
-                message = due ? "已到截止时间，正在完成已领取的块。" : "已停止领取，正在提交在途结果。"
+                if state?.reason == "quota_refreshed" { message = "周额度已刷新，已停领，正在完成在途任务。" }
+                else if state?.reason == "quota_unavailable" { message = "未读到周额度，已停领，正在完成在途任务。" }
+                else { message = due ? "已到截止时间，正在完成已领取的块。" : "已停止领取，正在提交在途结果。" }
+            } else if state?.phase == "quota_check" {
+                message = "正在核对本次领取前的周剩余额度…"
             } else if let s = state, s.phase == "cooldown" {
                 phase = .cooldown
                 let seconds = max(0, Int((s.retryAt ?? 0) - Date().timeIntervalSince1970))
@@ -690,7 +700,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                 message = "正在核对和补交上次已完成的结果。"
             } else if state?.phase == "revisit" {
                 phase = .revisit
-                message = "其他设备还有在途块。发现交回的任务后自动接续。"
+                message = "\(actual) 仍有在途块，交回后在本区自动接续。"
             } else if let s = state, s.processingErrors == true {
                 message = s.issued == 0 ? "正在核对异常块…" : "\(actual) · 处理异常块，已领 \(s.issued) 块，完成 \(s.completed) 块"
             } else if let s = state, s.issued > 0 {
@@ -712,6 +722,8 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                     + ((s.requeued ?? 0) > 0 ? "，回队 \(s.requeued ?? 0) 次" : "")
             switch s.reason {
             case "quota": phase = .quota; message = "额度恢复后点「开始标注」。" + counts
+            case "quota_refreshed": phase = .done; message = "周额度已刷新，已停止领取。" + counts
+            case "quota_unavailable": phase = .stopped; message = "未读到周额度，已停领。请检查 ChatGPT 登录或取消勾选「刷新」。"
             case "circuit_open": phase = .error; message = "连续 3 次试领失败。请排查后手动启动。" + counts
             case "storage": phase = .error; message = "本机存储不可用。请检查磁盘空间和目录权限。"
             case "local_error": phase = .error; message = "本机执行失败，已停领。请查看本机日志。"
@@ -738,6 +750,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         }
         if wasActive && !running {
             errorsFirst = false
+            stopOnRefresh = false
             discover()
         }
     }
@@ -747,6 +760,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         var args = ["start", "--workspace", selected, "--workers", String(count),
                     "--owner-pid", String(ProcessInfo.processInfo.processIdentifier)]
         if errorsFirst { args.append("--errors-first") }
+        if stopOnRefresh { args.append("--stop-on-refresh") }
         if mode == .current { args.append("--current-only") }
         if mode == .timed { args += ["--deadline", String(cutoff)] }
         if mode == .fixed, let n = number(batches) { args += ["--blocks", String(n)] }
@@ -765,7 +779,10 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                 self.notice = error ?? ""
                 self.refresh()
                 // A short run may finish before the first status poll.
-                if start && error == nil && !self.active { self.errorsFirst = false }
+                if start && error == nil && !self.active {
+                    self.errorsFirst = false
+                    self.stopOnRefresh = false
+                }
                 if error != nil || (start && !self.active) { self.discover() }
             }
         }
@@ -1219,6 +1236,11 @@ private struct Panel: View {
                         .foregroundStyle(model.errorsFirst ? Brand.accent : Brand.muted)
                         .fixedSize().disabled(model.frozen)
                         .help(model.priorityHelp).accessibilityHint(model.priorityHelp)
+                    Toggle("刷新", isOn: $model.stopOnRefresh)
+                        .toggleStyle(.checkbox).font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(model.stopOnRefresh ? Brand.accent : Brand.muted)
+                        .fixedSize().disabled(model.frozen)
+                        .help(model.refreshHelp).accessibilityHint(model.refreshHelp)
                     Spacer()
                     HStack(spacing: 10) {
                         Text("并行 Agent 数").font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.muted)
@@ -1325,7 +1347,7 @@ private struct Panel: View {
         guard model.active && !quitConfirmed else { return true }
         let alert = NSAlert()
         alert.messageText = "本机还有任务正在处理"
-        alert.informativeText = "立即退出会中断未提交的块。如需正常收尾，点「停止领取」，等待本机任务结束。"
+        alert.informativeText = "立即退出会让未完成块回到原工作区，不增加失败次数。若要完成已领任务，请点「停止领取」等待收尾。"
         alert.addButton(withTitle:"保持运行")
         alert.addButton(withTitle:"停止领取")
         alert.addButton(withTitle:"立即退出")
@@ -1423,6 +1445,7 @@ private struct Panel: View {
             }
             precondition(model.arguments(start:false) == ["stop"])
             model.errorsFirst = dest.contains("priority") || dest.contains("errorsrun")
+            model.stopOnRefresh = dest.contains("refresh")
             if dest.contains("run") || dest.contains("stop") || dest.contains("wait") {
                 model.active = true
                 model.phase = .running

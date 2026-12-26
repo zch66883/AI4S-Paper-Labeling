@@ -13,6 +13,28 @@ import json, pathlib, sys, time, os
 argv = sys.argv
 if argv[1:] == ["login", "status"]:
     sys.exit(0)
+if argv[1:] == ["app-server", "--listen", "stdio://"]:
+    samples=pathlib.Path.home()/"weekly.json"
+    for line in sys.stdin:
+        msg=json.loads(line)
+        if msg["method"]=="initialized":continue
+        if msg["method"]=="initialize":
+            result={}
+        elif msg["method"]=="account/read":
+            assert msg["params"]=={"refreshToken":False}
+            result={"account":{"type":"chatgpt","email":"fixture@example.invalid","planType":"pro"}}
+        else:
+            assert msg["method"]=="account/rateLimits/read"
+            pending=json.loads(samples.read_text())
+            week,short=pending.pop(0)
+            samples.write_text(json.dumps(pending))
+            windows=[dict(windowDurationMins=10080,usedPercent=100-week),
+                     dict(windowDurationMins=300,usedPercent=100-short)]
+            if len(pending)%2:windows.reverse()
+            result=dict(rateLimitsByLimitId=dict(codex=dict(limitId="codex",
+                        primary=windows[0],secondary=windows[1])))
+        print(json.dumps(dict(id=msg["id"],result=result)),flush=True)
+    sys.exit(0)
 assert argv[1] == "exec" and "--no-subagents" in argv and "--no-read-memories" in argv
 assert argv[argv.index("-m")+1] == "gpt-6.3-astra" and argv[argv.index("--effort")+1] == "low"
 data = sys.stdin.buffer.read().decode()

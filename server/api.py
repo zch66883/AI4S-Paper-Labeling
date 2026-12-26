@@ -17,7 +17,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
-from board import dashboard_rows
+from board import dashboard_rows, effective_state
 from common import CONFIG, sha
 from validate import REPAIR_LIMIT, encode, validate
 
@@ -84,7 +84,14 @@ def progress(blocks_only: bool = False):
                     data = {"workspaces": dashboard_rows(rows)}
                 else:
                     rows = db.execute("SELECT * FROM progress ORDER BY name DESC").fetchall()
-                    data = {"workspaces": rows, "at": int(time.time())}
+                    at = now(db)
+                    # Project expired leases here too, including for older Mac clients.
+                    for row in rows:
+                        for block in row["blocks"] or ():
+                            state = effective_state(block, at)
+                            if state != block["state"]:
+                                block.update(state=state, device=None, started=None, until=None, failures=None)
+                    data = {"workspaces": rows, "at": at}
             cache[blocks_only] = (time.monotonic() + 10, data)
         return data
 
@@ -129,15 +136,25 @@ def access(ws,key,identity=None):
         if identity is not None:check(identity==a['identity'],409,'workspace version mismatch')
         yield db,a['device']
 
+def unsupported(request, manifest):
+    if request.headers.get("x-ai4s-subbatches") == "1":
+        return []
+    return json.loads(manifest).get("needs_subbatches", [])
+
+
 @app.get('/v1/{ws}/snapshot')
-def snapshot(ws:str,key=Depends(fingerprint)):
+def snapshot(ws:str,request:Request,key=Depends(fingerprint)):
     with access(ws,key) as (db,device):
         # One statement so readers cannot mix an old manifest with a new queue.
         snapshot = db.execute("""SELECT manifest,
             (SELECT jsonb_object_agg(batch,t) FROM tasks WHERE ws=%s) AS tasks
             FROM workspaces WHERE name=%s""", (ws,ws)).fetchone()
-        return dict(manifest=base64.b64encode(snapshot["manifest"]).decode(), device=device,
+        data = dict(manifest=base64.b64encode(snapshot["manifest"]).decode(), device=device,
                     tasks=snapshot["tasks"] or {}, now=now(db))
+        skipped = unsupported(request, snapshot["manifest"])
+        if skipped:
+            data["unsupported"] = skipped
+        return data
 
 class Message(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True,allow_inf_nan=False)
@@ -170,12 +187,21 @@ class Report(Read):
     calls:int=Field(default=0,ge=0,le=4*(CONFIG["batch_size"]+REPAIR_LIMIT))
     seconds:float | None=Field(default=None,ge=0,le=1e7)
 
-def failed_task(t, n, reason):
-    # Keep the previous ticket until the next claim, so a lost response can be replayed.
-    failures = t.get("failures", 0) + 1
+# An abrupt shutdown can leave no client to send a final report. Expiry and
+# explicit returns must preserve exactly the same number of real failures.
+RETURNS = {"quota_exhausted", "app_closed", "interrupted", "device_offline"}
+
+
+def unfinished_task(t, n, reason):
+    # Keep the ticket for idempotent replay. An interrupted manual retry stays
+    # in the pre-existing error queue, without charging another failure.
+    failures = t.get("failures", 0) + int(reason not in RETURNS)
     task = dict(t, ended=n, reason=reason, failures=failures,
-                status="pending" if failures == 1 else "error")
+                status="pending" if failures < 2 else "error")
     task.pop("until", None)
+    task.pop("requeued", None)
+    if failures == 0:
+        task["requeued"] = True
     return task
 
 
@@ -183,7 +209,7 @@ def expire(db,ws,n):
     stale=db.execute("""select batch,t from tasks where ws=%s and state='running'
          and (t->>'until')::bigint<=%s order by batch for update skip locked""",(ws,n)).fetchall()
     for r in stale:
-        t=failed_task(r['t'], n, 'device_offline')
+        t=unfinished_task(r['t'], n, 'device_offline')
         db.execute('update tasks set t=%s where ws=%s and batch=%s',(Jsonb(t),ws,r['batch']))
     return [r['batch'] for r in stale]
 
@@ -206,8 +232,7 @@ def claim(ws:str,r:Reserve,request:Request,key=Depends(fingerprint)):
         version = db.execute("SELECT identity,manifest FROM workspaces WHERE name=%s",(ws,)).fetchone()
         check(r.identity == version["identity"],409,"workspace version mismatch")
         # Older clients can safely keep processing the smaller, single-call jobs.
-        skip = [] if request.headers.get("x-ai4s-subbatches") == "1" else (
-            json.loads(version["manifest"]).get("needs_subbatches", []))
+        skip = unsupported(request, version["manifest"])
         n=now(db)
         expire(db,ws,n)
         if r.replacement:
@@ -231,22 +256,24 @@ def claim(ws:str,r:Reserve,request:Request,key=Depends(fingerprint)):
             # be reported by another Mac, so normal claims must also have finished.
             rows = db.execute("""
                 SELECT batch,t FROM tasks
-                WHERE ws=%s AND batch <> ALL(%s::text[]) AND state='pending' AND coalesce((t->>'failures')::int,0)=0
+                WHERE ws=%s AND batch <> ALL(%s::text[]) AND state='pending'
+                  AND coalesce((t->>'failures')::int,0)=0 AND NOT (t ? 'requeued')
                 ORDER BY batch::int LIMIT %s FOR UPDATE SKIP LOCKED
             """, (ws,skip,r.count)).fetchall()
             if not rows:
                 rows = db.execute("""
                     SELECT batch,t FROM tasks
                     WHERE ws=%s AND batch <> ALL(%s::text[])
-                      AND state='pending' AND (t->>'failures')::int=1
+                      AND state='pending' AND ((t->>'failures')::int=1 OR t ? 'requeued')
                       AND NOT EXISTS (
                         SELECT 1 FROM tasks fresh
                         WHERE fresh.ws=%s AND fresh.state IN ('pending','running')
-                          AND coalesce((fresh.t->>'failures')::int,0)=0
+                          AND fresh.batch <> ALL(%s::text[])
+                          AND coalesce((fresh.t->>'failures')::int,0)=0 AND NOT (fresh.t ? 'requeued')
                       )
                     ORDER BY (t->>'ended')::bigint NULLS LAST, batch::int
                     LIMIT %s FOR UPDATE SKIP LOCKED
-                """, (ws,skip,ws,r.count)).fetchall()
+                """, (ws,skip,ws,skip,r.count)).fetchall()
         tickets=[]
         for row in rows:
             prior = row["t"]
@@ -254,6 +281,8 @@ def claim(ws:str,r:Reserve,request:Request,key=Depends(fingerprint)):
             failures = prior.get("failures", 2 if prior["status"] == "error" else 0)
             t = dict(count=prior["count"], status="running", device=device, started=n,
                      until=n+TTL, claim=uuid.uuid4().hex, failures=failures)
+            if prior.get("requeued"):
+                t["requeued"] = True
             db.execute('update tasks set t=%s where ws=%s and batch=%s',(Jsonb(t),ws,row['batch']))
             tickets.append(dict(batch=row['batch'],**t))
         db.execute('update requests set reply=%s where ws=%s and device=%s and request=%s',(Jsonb(tickets),*args))
@@ -315,14 +344,15 @@ def finish(ws:str,r:Report,key=Depends(fingerprint)):
         n = now(db)
         if t["until"] <= n:
             db.execute("UPDATE tasks SET t=%s WHERE ws=%s AND batch=%s",
-                       (Jsonb(failed_task(t,n,"device_offline")), ws,b))
+                       (Jsonb(unfinished_task(t,n,"device_offline")), ws,b))
             return {"status":"stale"}
         if r.error:
-            end = failed_task(t,n,r.error)
+            end = unfinished_task(t,n,r.error)
         else:
             end = dict(t, ended=n, status="done", sha256=sha(body))
             end.pop("until")
             end.pop("failures",None)
+            end.pop("requeued",None)
         info=dict(batch=b,usage=r.usage,calls=r.calls,seconds=r.seconds,model=CONFIG['model'],effort=CONFIG['effort'],**end)
         db.execute('insert into attempts(ws,batch,claim,entry,digest) values(%s,%s,%s,%s,%s)',(ws,b,x.claim,Jsonb(info),sig))
         if not r.error:

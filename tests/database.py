@@ -139,7 +139,7 @@ class Client:
         self.bin.mkdir()
         os.symlink(sys.executable, self.bin / "python3")
         (self.root / "scripts").mkdir()
-        for script in ["common", "tunnel", "portal", "dbclient", "monitor", "validate", "run", "worker", "claim", "resilience"]:
+        for script in ["common", "tunnel", "portal", "dbclient", "monitor", "validate", "run", "worker", "claim", "resilience", "quota"]:
             src = (ROOT / "scripts" / (script + ".py")).read_text()
             if script == "tunnel":
                 assert "PORT = 18080" in src

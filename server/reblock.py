@@ -96,9 +96,9 @@ def migrate(db, ws, expected=None, wait=0):
             "Completed task has no matching result")
     require(not apply or all(t["status"] != "running" for t in old.values()), "Live task")
     fresh = {k for k,t in old.items() if t["status"] == "pending" and k not in protected
-             and k not in past and not t.get("failures") and not t.get("claim")}
+             and k not in past and not t.get("failures") and not t.get("requeued") and not t.get("claim")}
     returned = {k for k,t in old.items() if t["status"] == "pending" and k not in protected
-                and t.get("failures") == 1}
+                and (t.get("failures") == 1 or t.get("requeued"))}
     fixed = old.keys() - fresh - returned
     require(all(old[k]["status"] != "pending" or k in protected for k in fixed),
             "Unexpected pending history")
@@ -128,7 +128,9 @@ def migrate(db, ws, expected=None, wait=0):
             # Do not attach a previous claim to a second job, or mix retries with fresh rows.
             prev = old[previous]
             task = dict(prev, count=len(lines)) if key == previous else dict(
-                task, failures=1, ended=prev.get("ended"), reason=prev.get("reason"))
+                task, failures=prev["failures"], ended=prev.get("ended"), reason=prev.get("reason"))
+            if prev.get("requeued"):
+                task["requeued"] = True
             meta["previous_batch"] = previous
         updated[key] = task
         rows = inputs(key, {"batches":metas}, body)

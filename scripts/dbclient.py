@@ -94,7 +94,7 @@ def query(path, data=None, token=None, binary=False, timeout=15, connection=None
     conn = (PrivateAPI(sockets(info)[1], timeout) if info else
             http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout))
     headers = {"Content-Type": "application/json"}
-    if path.endswith("/claim"):
+    if path.endswith(("/claim", "/snapshot")):
         headers["X-AI4S-Subbatches"] = "1"
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -139,7 +139,7 @@ def listing(timeout=6):
         # Match the website without sweeping leases or trusting the Mac clock.
         for x in blocks:
             if x["state"] == "running" and (x.get("until") or 0) <= data["at"]:
-                x["state"] = "error" if (x.get("failures") or 0) >= 1 else "pending"
+                x["state"] = "error" if (x.get("failures") or 0) >= 2 else "pending"
         done = [x for x in blocks if x["state"] == "done"]
         item = dict(name=w["name"], blocks=len(blocks), count=sum(x["count"] for x in blocks),
                     size=max((x["count"] for x in blocks), default=CONFIG["batch_size"]),

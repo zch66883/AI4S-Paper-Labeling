@@ -92,17 +92,18 @@ def errors_first(db,port):
         assert "不能" in c.run("--replace-block","001","--errors-first",expected=2)
         assert scalar(db,"SELECT count(*) FROM requests")==0
         out=c.run("--workers","4","--blocks","1","--errors-first")
-        assert re.findall(r"(qa-[a-f0-9]+)/(\d+)  已领取",out)==[(names[2],"003")],out
+        assert re.findall(r"(qa-[a-f0-9]+)/(\d+)  已领取",out)==[(names[1],"001")],out
         out=c.run("--workers","4","--blocks","3","--errors-first")
         assert re.findall(r"(qa-[a-f0-9]+)/(\d+)  已领取",out)==[
-            (names[0],"003"),(names[0],"002"),(names[1],"001")],out
+            (names[1],"002"),(names[1],"003"),(names[2],"003")],out
         assert scalar(db,"SELECT count(*) FROM results")==4
-        assert scalar(db,"SELECT count(*) FROM tasks WHERE state='pending'")==5
-        seed(names[1],"003")
-        out=c.run("--workers","1","--blocks","1")
-        assert re.findall(r"(qa-[a-f0-9]+)/(\d+)  已领取",out)==[(names[1],"002")],out
+        assert scalar(db,"SELECT count(*) FROM tasks WHERE state='pending'")==3
+        seed(names[2],"002")
+        out=c.run("--workers","1","--blocks","3")
+        assert re.findall(r"(qa-[a-f0-9]+)/(\d+)  已领取",out)==[
+            (names[2],"001"),(names[0],"001"),(names[0],"002")],out
         assert not json.loads((c.local/"scheduler.json").read_bytes())["errorsFirst"]
-        print("PASS  跨区先处理异常和二次过期块，合计上限约束两阶段，下次普通启动跳过异常")
+        print("PASS  本区优先于下一区红块，合计上限跨区生效，默认跳过红块但处理已有一次失败的过期块")
 
     with workspaces(db,port,2,3) as (c,names):
         seed(c.ws,"002")

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from common import CONFIG, LOCAL, YEAR, dump, require, save, sha
 from dbclient import AccessDenied, Database, NetworkError, NetworkTimeout, additional, device_entry, entries, listing
+from quota import read_weekly
 import resilience as policy
 from tunnel import ensure_tunnel
 from validate import InputRejected, PaperTooLong, annotate, inputs
@@ -356,6 +357,7 @@ class Scheduler:
         self.pending = {}
         self.active = {}
         self.unresolved = set()
+        self.last_weekly = None
         self.processing_errors = False
         self.breaker = policy.Breaker()
         self.waiting = self.offline = self.deadline_hit = False
@@ -555,30 +557,49 @@ class Scheduler:
 
     @staticmethod
     def error_claims(state):
-        # Like the dashboard, include a second expiry even before the server's
-        # next claim/heartbeat materializes it as an error.
+        # Expiry can only restore an error if this was already a manual red-block retry.
         return {b: t["claim"] for b, t in state["tasks"].items()
                 if t["status"] == "error" or (t["status"] == "running"
-                    and t["until"] <= state["now"] and t.get("failures", 0) >= 1)}
+                    and t["until"] <= state["now"] and t.get("failures", 0) >= 2)}
 
     def available(self, state, error_claims=None):
         """Use a fresh authenticated snapshot for end-of-route decisions, never dashboard cache."""
         if error_claims is not None:
             return any(error_claims.get(b) == claim for b, claim in self.error_claims(state).items()), False
         running = normal_running = retries = fresh = False
-        for t in state["tasks"].values():
+        unsupported = set(state.get("unsupported", ()))
+        for batch, t in state["tasks"].items():
+            if batch in unsupported:
+                continue
             if t["status"] == "running":
                 if t["until"] > state["now"]:
-                    running |= t.get("failures", 0) < 2
-                    normal_running |= not t.get("failures")
+                    running = True
+                    normal_running |= not (t.get("failures") or t.get("requeued"))
                 else:
-                    retries |= not t.get("failures")
+                    retries |= t.get("failures", 0) < 2
             elif t["status"] == "pending":
-                if not t.get("failures"):
+                if not (t.get("failures") or t.get("requeued")):
                     fresh = True
                 else:
                     retries = True
         return fresh or (retries and not normal_running), running
+
+    def check_weekly(self):
+        """Check once per new reservation, never on a timer or a heartbeat."""
+        self.update("quota_check")
+        try:
+            sample = read_weekly(self.exe, self.blocked)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            if not self.blocked():
+                self.reason = "quota_unavailable"
+                self.halt.set()
+                print("无法读取周额度，已停领。请检查 ChatGPT 登录和周额度。", flush=True)
+            return None
+        if self.last_weekly and sample[0] == self.last_weekly[0] and sample[1] > self.last_weekly[1]:
+            self.reason = "quota_refreshed"
+            self.halt.set()
+            print("周剩余额度增加，停止新领取，继续完成已领任务。", flush=True)
+        return sample
 
     def pause(self, seconds):
         deadline = time.monotonic() + seconds
@@ -629,6 +650,19 @@ class Scheduler:
                     self.reason = "storage"
                     self.update()
                     continue
+                if self.args.stop_on_refresh:
+                    # Do not read quota just to check for work. In particular, no
+                    # polling during a wait for another device to return a ticket.
+                    if not replacement and not self.available(self.service.snapshot(), error_claims)[0]:
+                        exhausted = True
+                        continue
+                    if self.blocked():
+                        continue
+                    sample = self.check_weekly()
+                    self.update()
+                    if self.blocked():
+                        continue
+                    self.renew()
                 tickets = self.service.reserve(free, self.blocked, error_claims, replacement)
                 if tickets is None:
                     check = self.service.snapshot(timeout=6)
@@ -639,6 +673,8 @@ class Scheduler:
                                and t["claim"] not in known and t["until"] > check["now"]]
                     require(len(tickets) <= min(64, free), "无法核对最后一批已领取任务，请检查是否重复使用设备。")
                 if tickets:
+                    if self.args.stop_on_refresh:
+                        self.last_weekly = sample
                     known.update(t["claim"] for t in tickets)
                     self.accept(tickets, probe)
                     continue
@@ -657,6 +693,27 @@ class Scheduler:
             self.service = self.client(name)
             self.update()
         return self.service.snapshot()
+
+    def drain_workspace(self, state):
+        """Finish the local queue and its returns before moving to another workspace."""
+        while not self.blocked() and not self.limit():
+            available, running = self.available(state)
+            if available or self.args.replace_block:
+                before = self.issued
+                self.update()
+                self.process(state)
+                if self.blocked() or self.limit():
+                    return
+                if self.issued == before:
+                    # A concurrent claim or maintenance transaction held the row lock.
+                    self.pause(1)
+            elif running:
+                self.update("revisit")
+                self.pause(policy.REVISIT)
+            else:
+                return
+            if not self.blocked():
+                state = self.service.snapshot()
 
     def work(self):
         self.update("running")
@@ -689,60 +746,37 @@ class Scheduler:
                     order = names[i:] + names[:i]
                 else:
                     order.extend(names)
+        errors = {}
         if self.args.errors_first:
-            # Freeze one set of claim IDs per workspace before starting any work.
-            # Drain all in-scope errors before spending the shared budget on normal
-            # tickets. Never refresh this list on reconnect or during revisits.
+            # Freeze the initial red tickets once. Never expand this list on
+            # reconnect, during a revisit, or when a new workspace opens.
             self.processing_errors = True
             self.update()
-            errors = {}
             for name in order:
                 if self.blocked():
                     return
-                service = self.client(name)
-                claims = self.error_claims(service.snapshot())
+                claims = self.error_claims(self.client(name).snapshot())
                 if claims:
                     errors[name] = claims
-            for name, claims in errors.items():
-                if self.blocked() or self.limit():
-                    return
-                print(f"优先处理工作区 {name} 的异常块", flush=True)
-                self.process(self.select(name), claims)
-            self.processing_errors = False
-            self.update()
         for i, name in enumerate(order):
             if self.blocked() or self.limit():
                 return
             if i:
                 print(f"继续领取工作区 {name}", flush=True)
-            self.process(self.select(name))
-        # Once around for a fixed budget. In continuous mode, wait for outstanding
-        # leases and revisit only ordinary returned work.
-        if self.args.blocks is not None:
-            return
-        while not self.blocked():
-            running = False
-            previous = self.issued
-            if not single:
-                order.extend(refresh())
-            for name in order:
-                if self.blocked():
+            self.processing_errors = name in errors
+            state = self.select(name)
+            if self.processing_errors:
+                print(f"优先处理工作区 {name} 的异常块", flush=True)
+                self.process(state, errors[name])
+                self.processing_errors = False
+                self.update()
+                if self.blocked() or self.limit():
                     return
-                # Polling an idle workspace must not change the UI selection.
-                service = self.client(name)
-                state = service.snapshot()
-                available, active = self.available(state)
-                running |= active
-                if available and not self.blocked():
-                    self.service = service
-                    self.update()
-                    self.process(state)
-            if previous != self.issued:
-                continue
-            if not running:
-                break
-            self.update("revisit")
-            self.pause(policy.REVISIT)
+                state = self.service.snapshot()
+            self.drain_workspace(state)
+            if (not single and self.args.blocks is None and i == len(order) - 1
+                    and not self.blocked()):
+                order.extend(refresh())
 
     def run(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -776,8 +810,8 @@ class Scheduler:
             else:
                 self.reason = "limit" if self.limit() else "empty"
         self.update("finished")
-        print(f"本机共领取 {self.issued} 块，完成 {self.completed} 块，首次失败回队 {self.requeued} 次，未完成 {self.failed} 块。")
-        return int(self.failed > 0 or self.reason not in ("stopped", "limit", "empty", "deadline")
+        print(f"本机共领取 {self.issued} 块，完成 {self.completed} 块，回队 {self.requeued} 次，未完成 {self.failed} 块。")
+        return int(self.failed > 0 or self.reason not in ("stopped", "limit", "empty", "deadline", "quota_refreshed")
                    or (self.reason == "limit" and bool(self.unresolved)))
 
 
@@ -797,7 +831,8 @@ def main():
     stop.add_argument("--until-empty", action="store_true", help="持续跨区领取")
     stop.add_argument("--current-only", action="store_true", help="仅在所选工作区领取，不跨区")
     stop.add_argument("--replace-block", metavar="BLOCK", help="只重标指定的已完成块，校验通过后替换同名结果")
-    p.add_argument("--errors-first", action="store_true", help="本次先处理范围内已有的异常块，再领取普通块")
+    p.add_argument("--errors-first", action="store_true", help="在每个工作区内先处理本轮开始时已有的异常块")
+    p.add_argument("--stop-on-refresh", action="store_true", help="每次新领取前比较周剩余额度，增加时停领并收尾")
     p.add_argument("--execute", action="store_true")
     a = p.parse_args()
     if a.replace_block is not None:
@@ -830,7 +865,7 @@ def main():
             (LOCAL / ("STOP-" + a.device)).unlink(missing_ok=True)
             save(INFO, dump(dict(device=a.device, workers=a.workers, batches=a.blocks,
                                  pid=os.getpid(), workspace=a.workspace, currentOnly=a.current_only,
-                                 deadline=a.deadline, errorsFirst=a.errors_first)))
+                                 deadline=a.deadline, errorsFirst=a.errors_first, stopOnRefresh=a.stop_on_refresh)))
         return schedule(service, a, exe)
 
 

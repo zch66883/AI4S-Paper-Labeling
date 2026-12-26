@@ -301,7 +301,8 @@ run.Scheduler.settle=delayed"""
         assert s["reason"]=="quota" and s["completed"]==1 and s["requeued"]==3 and s["issued"]==4,out
         assert scalar(db,"SELECT count(*) FROM tasks WHERE ws=%s AND state='running'",c.ws)==0
         assert scalar(db,"SELECT count(*) FROM results WHERE ws=%s",c.ws)==1
-        assert scalar(db,"SELECT count(*) FROM tasks WHERE ws=%s AND (t->>'failures')::int=1",c.ws)==3
+        assert scalar(db,"""SELECT count(*) FROM tasks WHERE ws=%s AND state='pending'
+                      AND t->>'reason'='quota_exhausted' AND (t->>'failures')::int=0""",c.ws)==3
         no_papers(c)
     print("PASS  短暂模型断网同号重试、模型无权限、服务故障、磁盘不足、额度耗尽先交 1 块再退 3 块")
 
@@ -364,7 +365,8 @@ def revisit(db,port):
         db.commit()
         with exercise(c,"--workers","2","--until-empty") as proc:
             wait_until(lambda:state(c).get("phase")=="revisit")
-            assert state(c)["issued"]==3
+            assert state(c)["issued"]==1 and state(c)["workspace"]==target
+            assert not scalar(db,"SELECT count(*) FROM requests WHERE ws<>%s",target)
             count=scalar(db,"SELECT count(*) FROM requests")
             time.sleep(.35)
             assert scalar(db,"SELECT count(*) FROM requests")==count
@@ -375,7 +377,7 @@ def revisit(db,port):
             assert scalar(db,"SELECT count(*) FROM results")==4
             assert scalar(db,"SELECT count(*) FROM tasks WHERE state='running'")==0
             no_papers(c)
-    print("PASS  先跨区再回看失联设备的块，等待期间不发空领取请求，无任务时自动结束")
+    print("PASS  先等待本区并接手失联设备的块，再跨区，等待期间不发空领取请求")
 
 
 if __name__=="__main__":

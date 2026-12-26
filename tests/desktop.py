@@ -81,6 +81,7 @@ scenario = r'''
         model.batches = "5"
         precondition(model.canStart && model.taskFeedback.detail.contains("5 块") && model.arguments(start:true)!.suffix(2)==["--blocks","5"])
         precondition(!model.arguments(start:true)!.contains("--errors-first"))
+        precondition(!model.stopOnRefresh && !model.arguments(start:true)!.contains("--stop-on-refresh"))
         model.errorsFirst = true
         model.refresh()
         precondition(!model.active && !model.busy && model.errorsFirst && model.taskFeedback.detail.contains("先处理异常块"))
@@ -136,6 +137,11 @@ scenario = r'''
             model.errorsFirst = true
             let priority = model.arguments(start:true)!
             precondition(priority.count == normal.count + 1 && priority.filter { $0 != "--errors-first" } == normal)
+            model.stopOnRefresh = true
+            let guarded = model.arguments(start:true)!
+            precondition(guarded.count == priority.count + 1 && guarded.filter { $0 != "--stop-on-refresh" } == priority)
+            precondition(model.taskFeedback.detail.contains("周剩余额度") && !model.active)
+            model.stopOnRefresh = false
         }
         model.mode = .continuous
         model.errorsFirst = false

@@ -201,6 +201,23 @@ portal.main()"""
             assert [p.read_bytes() for p in files]==preserved
             assert "已移除" in admin("revoke","limited")
             print("PASS  签名包原 SSH 连接直接发现并完成新增区，接入配置和密钥不变，限定签发保持原区")
+            for i in range(4):
+                create(db, "weekly-"+str(i), True)
+            sys.modules["api"].cache.clear()
+            samples=home/"weekly.json"
+            samples.write_text(json.dumps([[18,3],[18,100],[12,80],[13,40]]))
+            proxy.log.clear()
+            run(worker,"start","--workspace","weekly-3","--workers","1","--blocks","4","--stop-on-refresh")
+            info=json.loads((local/"scheduler.json").read_bytes())
+            pid=info["pid"]
+            wait_until(done,40)
+            guarded=json.loads((local/"run-state.json").read_bytes())
+            assert info["stopOnRefresh"] and guarded["reason"]=="quota_refreshed"
+            assert guarded["issued"]==guarded["completed"]==proxy.log.count("claim")==3
+            assert not json.loads(samples.read_text())
+            assert not scalar(db,"SELECT count(*) FROM requests WHERE ws='weekly-0'")
+            assert scalar(db,"SELECT count(*) FROM results WHERE ws LIKE %s","weekly-%")==3
+            print("PASS  签名包按周额度 18、18、12、13 跨区领取三次，忽略短窗口增长，第四次停领")
             assert "已移除" in admin("revoke","qa-mac")
             assert "qa-mac" not in admin("list")
             # Use the executable entry point here to check the user-facing denial.

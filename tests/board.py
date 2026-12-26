@@ -34,7 +34,7 @@ class Projection(unittest.TestCase):
         self.assertEqual(active["devices"], [
             {"device": "a", "agents": 2}, {"device": "b", "agents": 1}])
         self.assertEqual([b["state"] for b in active["blocks"]],
-                         ["running", "done", "running", "running", "pending", "error", "pending"])
+                         ["running", "done", "running", "running", "pending", "pending", "pending"])
         self.assertEqual(other["devices"], [])
         self.assertEqual(empty, {"name": "empty", "blocks": [], "devices": []})
 

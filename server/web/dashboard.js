@@ -101,6 +101,30 @@ document.addEventListener('pointerdown', event => {
 });
 window.addEventListener('resize', () => showBlock(selected));
 
+function paintDevices() {
+  // Count each device once, across all workspaces in the same progress snapshot.
+  const running = new Map();
+  for (const row of rows) {
+    for (const {device, agents} of row.devices) {
+      if (agents > 0) running.set(device, (running.get(device) || 0) + agents);
+    }
+  }
+  const devices = [...running].sort(([a, x], [b, y]) =>
+    y - x || a.localeCompare(b, 'zh-CN', {numeric: true}));
+  $('online').textContent = fmt(devices.length);
+  $('agents').textContent = fmt(devices.reduce((sum, [, n]) => sum + n, 0));
+  $('idle').hidden = devices.length !== 0;
+  $('devices').hidden = devices.length === 0;
+  $('devices').replaceChildren(...devices.map(([device, agents]) => {
+    const line = element('div', 'device');
+    line.setAttribute('role', 'listitem');
+    const count = element('span', 'count');
+    count.append(element('b', '', fmt(agents)), ' 个 Agent');
+    line.append($('device-icon').content.cloneNode(true), element('span', 'code', device), count);
+    return line;
+  }));
+}
+
 function paint() {
   const w = rows.find(row => row.name === $('workspace').value);
   if (!w) return;
@@ -109,7 +133,7 @@ function paint() {
   const total = w.blocks.length;
   $('content').hidden = false;
   $('pct').textContent = (total ? 100 * count.done / total : 0).toFixed(2) + '%';
-  $('completed').textContent = fmt(count.done) + ' / ' + fmt(total) + ' 块';
+  $('completed').textContent = '已完成 ' + fmt(count.done) + ' / ' + fmt(total) + ' 块';
   $('bar').replaceChildren();
   $('bar').setAttribute('aria-label', '已完成 ' + fmt(count.done) + ' 块，共 ' + fmt(total) + ' 块');
   for (const [key, n] of Object.entries(count)) {
@@ -121,14 +145,6 @@ function paint() {
   for (const btn of $('filters').children) {
     btn.lastChild.textContent = fmt(count[btn.dataset.state] ?? total);
   }
-  $('online').textContent = fmt(w.devices.length) + ' 台';
-  $('devices').parentElement.classList.toggle('empty', w.devices.length === 0);
-  const lines = w.devices.map(({device, agents}) => {
-    const line = element('div', 'device');
-    line.append(element('span', 'code', device), element('b', '', fmt(agents) + ' 个 Agent'));
-    return line;
-  });
-  $('devices').replaceChildren(...lines);
   drawBlocks(w.blocks);
   applyFilter();
 }
@@ -155,7 +171,11 @@ async function refresh() {
       else {filter = ''; selectBlock(null);}
       $('workspace').disabled = false;
     }
-    if (changed || !$('error').hidden) paint();
+    if (changed || !$('error').hidden) {
+      paintDevices();
+      paint();
+    }
+    $('updated').textContent = new Date().toLocaleTimeString('zh-CN', {hour12: false}) + ' 更新';
     $('error').hidden = true;
   } catch {
     $('error').hidden = false;
