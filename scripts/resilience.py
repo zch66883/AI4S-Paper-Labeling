@@ -76,6 +76,9 @@ class Breaker:
 
 def kind_of_cli_error(message):
     """Only classify CLI error events/diagnostics, never model answers or paper text."""
+    if any(k in message for k in ("input_too_large", "input exceeds the maximum length",
+                                  "context_length_exceeded", "context window exceeded")):
+        return "input_too_large"
     status = re.search(r"\b(?:http(?:/\d(?:\.\d)?)?(?: status)?|status(?: code)?)\W{1,6}([45]\d\d)\b", message)
     code = int(status[1]) if status else 0
     if code == 401 or any(k in message for k in (
@@ -172,9 +175,14 @@ def retire(local, claim, status):
 
 def replay(data, service, snapshot):
     """No model, no reservation. Check the same workspace, device, lease and input version."""
-    require(data["workspace"] == service.name and data["identity"] == service.version
-            and data["device"] == service.device and data["credential"] == sha(service.token.encode()),
+    require(data["workspace"] == service.name and data["device"] == service.device
+            and data["credential"] == sha(service.token.encode()),
             "待提交记录与当前设备或规则不匹配。")
+    # A reblock runs only after all leases drain. A late receipt from the
+    # previous manifest can be acknowledged locally but must never be posted.
+    previous = (getattr(service, "m", None) or {}).get("previous_identity")
+    prior = bool(previous) and previous == data["identity"]
+    require(data["identity"] == service.version or prior, "待提交记录与当前设备或规则不匹配。")
     report = data["report"]
     ticket = report["ticket"]
     current = snapshot["tasks"].get(ticket["batch"], {})
@@ -182,7 +190,7 @@ def replay(data, service, snapshot):
         return "stale"
     if current["status"] == "done":
         return "done" if current["sha256"] == sha(encode(report["items"])) else "stale"
-    if current["status"] != "running" or current["until"] <= snapshot["now"]:
+    if prior or current["status"] != "running" or current["until"] <= snapshot["now"]:
         return "stale"
     # The transaction repeats all ownership checks even if another device moved first.
     return service.finish(report)

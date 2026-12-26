@@ -66,8 +66,12 @@ def drain(db, port):
 
 def lost_reply(db, port, proxy):
     initial=Replies.__call__
-    for delivered in (False, True):
+    for delivered, errors_first in ((False,False), (True,False), (False,True), (True,True)):
         with workspaces(db,port,1,4) as (c,names):
+            if errors_first:
+                db.execute("""UPDATE tasks SET t=t||jsonb_build_object('status','error','device','test-1',
+                          'claim',repeat('e',32),'started',1,'ended',2,'failures',2)
+                          WHERE ws=%s AND batch='004'""",(c.ws,))
             # A ticket from an earlier crashed job belongs to this device but not this run.
             db.execute("""UPDATE tasks SET t=t||jsonb_build_object('status','running','device','test-0',
                       'claim',repeat('d',32),'started',floor(extract(epoch FROM now()))::bigint-10,
@@ -85,17 +89,22 @@ def lost_reply(db, port, proxy):
                 end=int(time.time())+2
                 # Retry delay is 3 s. The deadline is earlier than the first resend.
                 with patch.object(Replies,"__call__",observe):
-                    c.run("--workers","1","--deadline",str(end))
+                    flags = ["--errors-first"] if errors_first else []
+                    c.run("--workers","1","--deadline",str(end),*flags)
             finally:
                 failed.clear()
             assert len(seen)==1 and seen[0]<end<=time.time(),seen
             assert state(c)["reason"]=="deadline"
             assert state(c)["issued"]==state(c)["completed"]==int(delivered)
             assert scalar(db,"SELECT count(*) FROM requests")==int(delivered)
-            assert scalar(db,"SELECT count(*) FROM results WHERE batch='002'")==int(delivered)
+            expected_batch = "004" if errors_first else "002"
+            assert scalar(db,"SELECT count(*) FROM results WHERE batch=%s",expected_batch)==int(delivered)
+            if errors_first:
+                assert scalar(db,"SELECT state FROM tasks WHERE batch='002'")=="pending"
+                assert scalar(db,"SELECT state FROM tasks WHERE batch='004'")==("done" if delivered else "error")
             assert scalar(db,"SELECT t->>'claim' FROM tasks WHERE batch='001'")=="d"*32
             no_papers(c)
-    print("PASS  领取请求丢失和成功后回执丢失，到点只读核对，不重发领取，不接管上轮遗留块")
+    print("PASS  普通与异常领取的请求或回执丢失，到点只读核对，不重发、不接管旧任务、不切换阶段")
 
 
 def finish_after_end(db, port, proxy):

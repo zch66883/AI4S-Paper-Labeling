@@ -205,7 +205,7 @@ def retries(db,port):
                 assert state(c)["requeued"]==1 and state(c)["completed"]==0
             else:
                 assert state(c)["completed"]==1 and not state(c)["requeued"]
-                assert scalar(db,"SELECT entry->>'calls' FROM attempts WHERE ws=%s",c.ws)=="2"
+                assert scalar(db,"SELECT entry->>'calls' FROM attempts WHERE ws=%s",c.ws)=="4"
                 assert len(list(c.local.glob("started-*")))==4
             no_papers(c)
     print("PASS  断线重试不接纳上次残留答案，首标与补标各重试一次仍只结算一块，无论文残留")

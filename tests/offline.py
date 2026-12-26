@@ -21,7 +21,7 @@ assert len(rows) and all(len(r) in (2,3) for r in rows)
 assert all(isinstance(r[1], dict) and "id" in r[1] for r in rows)
 if len(rows)>1:
     assert any(r[1].get("extra")=="sample_title" for r in rows)
-    assert any("abstract" not in r[1] for r in rows)
+    if rows[0][0] == 1: assert "abstract" not in rows[0][1]
 out = pathlib.Path(argv[argv.index("-o")+1])
 local=out.parents[2]
 test=(local/"mode").read_text() if (local/"mode").exists() else ""
@@ -80,7 +80,7 @@ if test=="flaky":
         rows=[]
 if test=="bad11":
     rows=rows[11:]
-if test=="bad10" and attempt==1:
+if test=="bad10" and attempt==1 and rows[0][0]==1:
     rows=rows[10:]
 if test=="repeat":
     rows=rows[1:]
@@ -180,19 +180,20 @@ def test_jsonl():
     assert rows == [(paper.get("id"), paper) for paper in papers]
     def run(n, bad_again=False):
         attempts=[]
+        invalid = [471,7,87,121,333,20,29,44,131,250,498][:n]
         def call(prompt):
             entries=[json.loads(line) for line in prompt.decode().splitlines() if line.startswith("[")]
             for entry in entries:
-                assert len(entry) == (3 if attempts else 2)
+                assert len(entry) == (3 if len(attempts)>=2 else 2)
                 assert entry[1] == papers[entry[0]-1]
-                if attempts:
+                if len(attempts)>=2:
                     assert isinstance(entry[2], str) and entry[2]
             indexes=[entry[0] for entry in entries]
             attempts.append(indexes)
             good={i:dump(dict(index=i,fixed=["研究论文","AI"],dynamic=[str(i)])) for i in indexes}
-            if len(attempts)==1:
-                for i in range(1,n+1):
-                    k = [471,7,87,121,333,20,29,44,131,250,498][i-1]
+            if len(attempts)<=2:
+                for i,k in enumerate(invalid,1):
+                    if k not in good: continue
                     if i==1: good[k]=dump(dict(index=k,fixed=["研究论文","工程设计"],dynamic=[]))
                     elif i==2: good[k]+=good[k]
                     elif i==3: good[k]=b"{broken json\n"
@@ -210,7 +211,7 @@ def test_jsonl():
             assert n<=10 and not bad_again
             validate(encode(items),[p.get("id") for p in papers])
             assert [v["dynamic"] for v in items]==[[str(i)] for i in range(1,501)]
-        assert list(map(len,attempts))==([500,n] if 1<=n<=10 else [500]),attempts
+        assert list(map(len,attempts))==([300,200,n] if 1<=n<=10 else [300,200]),attempts
     for n in (0,1,10,11):
         run(n)
     run(1,True)
@@ -229,7 +230,7 @@ def test_split():
         source.write_bytes(b"".join(rows))
         def run(*args):
             return json.loads(subprocess.check_output([PYTHON, "-B", "scripts/split.py", *args], cwd=root))
-        assert run("--create", source)["blocks"] == 3
+        assert run("--create", source)["blocks"] == 4
         assert run("--verify", "--source", source)["papers"] == 1003
         from common import dump, sha
         ws = root/"data"/"stripe"

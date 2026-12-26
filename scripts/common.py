@@ -12,7 +12,9 @@ HOME = Path.home() / "Library/Application Support/AI4S-Paper-Labeling" if BUNDLE
 LOCAL = HOME / ".local"
 CONFIG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 YEAR = CONFIG["year"]  # Default and location of the original ledger.
-SIZE = CONFIG["batch_size"]
+# The hashed config is shared with historical 500-row workspaces.
+LEGACY_SIZE = CONFIG["batch_size"]
+SIZE = 300
 RULE = ROOT / "rules" / CONFIG["rules"]
 PROMPT = ROOT / "rules" / "标注提示词.md"
 STATE = "monitor/progress.json"
@@ -57,10 +59,10 @@ def manifest(name=YEAR, raw=None):
         require(path.is_file(), f"工作区 {name} 缺少 manifest.json")
         raw = path.read_bytes()
     m = json.loads(raw)
-    require(m["year"] == name and m["size"] == SIZE, "配置与分块清单不符")
+    require(m["year"] == name and m["size"] in (SIZE, LEGACY_SIZE), "配置与分块清单不符")
     blocks = m["batches"]
     require(blocks and list(blocks) == [f"{i+1:03d}" for i in range(len(blocks))], "块编号不连续")
-    require(all(0 < b["count"] <= SIZE for b in blocks.values()) and
+    require(all(0 < b["count"] <= m["size"] for b in blocks.values()) and
             sum(i["count"] for i in blocks.values()) == m["count"], "块大小与清单不符")
     m["_digest"] = sha(raw)
     return m

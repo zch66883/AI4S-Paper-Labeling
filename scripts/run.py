@@ -1,4 +1,4 @@
-"""One desktop scheduler, independent ephemeral Codex sessions, one per batch."""
+"""One desktop scheduler, one lease per slot and fresh Codex sessions per group."""
 import argparse
 import concurrent.futures as jobs
 import fcntl
@@ -17,7 +17,7 @@ from pathlib import Path
 from common import CONFIG, LOCAL, YEAR, dump, require, save, sha
 from dbclient import AccessDenied, Database, NetworkError, NetworkTimeout, entries, listing
 import resilience as policy
-from validate import annotate, inputs
+from validate import InputRejected, PaperTooLong, annotate, inputs
 
 LOCK = LOCAL / "scheduler.lock"
 INFO = LOCAL / "scheduler.json"
@@ -168,6 +168,8 @@ def run_cli(exe, prompt, folder, attempt, abort, report):
         failures = [e for e in events if e.get("type") in ("error", "turn.failed")]
         message = (json.dumps(failures, ensure_ascii=False) + " " + diagnostic).lower()
         kind = policy.kind_of_cli_error(message)
+        if kind == "input_too_large":
+            raise InputRejected()
         if kind in ("login", "configuration", "storage"):
             raise SessionError(kind)
         raise CLIError(kind)
@@ -200,18 +202,20 @@ def session(exe, ticket, service, raw, abort):
         rows = inputs(b, service.m, raw)
 
         def call(prompt):
-            attempt = rep["calls"] + 1
             try:
-                return run_cli(exe, prompt, folder, attempt, abort, rep)
+                return run_cli(exe, prompt, folder, rep["calls"] + 1, abort, rep)
             except CLIError as exc:
                 if str(exc) not in policy.TEMPORARY:
                     raise
                 # A transient failure gets one retry of the same step and same lease.
                 # The scheduler must renew ownership before authorizing that retry.
                 abort.wait_for_retry(str(exc))
-                return run_cli(exe, prompt, folder, attempt, abort, rep)
+                return run_cli(exe, prompt, folder, rep["calls"] + 1, abort, rep)
 
         rep["items"] = annotate(rows, call)
+    except PaperTooLong as exc:
+        print(f"{service.name}/{ticket['batch']}  {exc}", flush=True)
+        rep.update(error="paper_too_long", batch_only=True)
     except CLIError as exc:
         rep.update(error=str(exc), batch_only=True)
     except TimeoutError:
@@ -241,9 +245,9 @@ def cleanup_receipts(ticket, workspace):
         record = folder / "ticket.json"
         if record.is_symlink() or json.loads(record.read_bytes()) != dict(workspace=workspace, **ticket):
             return False
-        for attempt in (1, 2):
-            for name in ("answer-{}.jsonl", "events-{}.jsonl", "stderr-{}.log"):
-                (folder / name.format(attempt)).unlink(missing_ok=True)
+        for file in folder.iterdir():
+            if re.fullmatch(r"(?:(?:answer|events)-[1-9]\d*\.jsonl|stderr-[1-9]\d*\.log)", file.name):
+                file.unlink(missing_ok=True)
         record.unlink()
         folder.rmdir()
         return True
@@ -348,7 +352,7 @@ class Scheduler:
         self.pending = {}
         self.active = {}
         self.unresolved = set()
-        self.eligibility = {}
+        self.processing_errors = False
         self.breaker = policy.Breaker()
         self.waiting = self.offline = self.deadline_hit = False
         self.last_beat = time.time()
@@ -396,7 +400,7 @@ class Scheduler:
                 phase = "running"
         payload = dict(pid=os.getpid(), workspace=self.service.name, phase=phase, issued=self.issued,
                        completed=self.completed, failed=self.failed, requeued=self.requeued,
-                       reason=self.reason, probe=self.breaker.round)
+                       reason=self.reason, probe=self.breaker.round, processingErrors=self.processing_errors)
         if until is not None:
             payload["retryAt"] = int(time.time() + max(0, until - time.monotonic()) + .99)
         if payload == self.last_ui:
@@ -545,14 +549,23 @@ class Scheduler:
             self.breaker.until = time.monotonic()
         self.update()
 
-    def available(self, state, name=None):
+    @staticmethod
+    def error_claims(state):
+        # Like the dashboard, include a second expiry even before the server's
+        # next claim/heartbeat materializes it as an error.
+        return {b: t["claim"] for b, t in state["tasks"].items()
+                if t["status"] == "error" or (t["status"] == "running"
+                    and t["until"] <= state["now"] and t.get("failures", 0) >= 1)}
+
+    def available(self, state, error_claims=None):
         """Use a fresh authenticated snapshot for end-of-route decisions, never dashboard cache."""
-        eligible = self.eligibility[name or self.service.name]
+        if error_claims is not None:
+            return any(error_claims.get(b) == claim for b, claim in self.error_claims(state).items()), False
         running = normal_running = retries = fresh = False
-        for b, t in state["tasks"].items():
+        for t in state["tasks"].values():
             if t["status"] == "running":
                 if t["until"] > state["now"]:
-                    running = True
+                    running |= t.get("failures", 0) < 2
                     normal_running |= not t.get("failures")
                 else:
                     retries |= not t.get("failures")
@@ -561,8 +574,6 @@ class Scheduler:
                     fresh = True
                 else:
                     retries = True
-            elif t["status"] == "error" and eligible.get(b) == t["claim"]:
-                retries = True
         return fresh or (retries and not normal_running), running
 
     def pause(self, seconds):
@@ -573,11 +584,7 @@ class Scheduler:
                 break
             time.sleep(min(.25, left))
 
-    def process(self, state):
-        name = self.service.name
-        eligible = self.eligibility.setdefault(name, {
-            b: t["claim"] for b, t in state["tasks"].items() if t["status"] == "error"
-        })
+    def process(self, state, error_claims=None):
         # If the reply to the last claim is lost, a read-only snapshot can
         # identify newly assigned tickets without issuing another POST after Stop.
         known = {t["claim"] for t in state["tasks"].values() if t.get("claim")}
@@ -606,7 +613,7 @@ class Scheduler:
                 free = min(1, free) if not self.pending else 0
             if free > 0 and not exhausted and not retrying and not self.blocked():
                 if probe:
-                    if not self.available(self.service.snapshot())[0]:
+                    if not self.available(self.service.snapshot(), error_claims)[0]:
                         break
                     self.pause(max(0, self.breaker.until-time.monotonic()))
                     if self.blocked():
@@ -618,7 +625,7 @@ class Scheduler:
                     self.reason = "storage"
                     self.update()
                     continue
-                tickets = self.service.reserve(free, self.blocked, eligible, replacement)
+                tickets = self.service.reserve(free, self.blocked, error_claims, replacement)
                 if tickets is None:
                     check = self.service.snapshot(timeout=6)
                     if self.waiting:
@@ -658,6 +665,28 @@ class Scheduler:
             if first in names:
                 i = names.index(first)
                 order = names[i:] + names[:i]
+        if self.args.errors_first:
+            # Freeze one set of claim IDs per workspace before starting any work.
+            # Drain all in-scope errors before spending the shared budget on normal
+            # tickets. Never refresh this list on reconnect or during revisits.
+            self.processing_errors = True
+            self.update()
+            errors = {}
+            for name in order:
+                if self.blocked():
+                    return
+                service = Database(name)
+                self.attach(service)
+                claims = self.error_claims(service.snapshot())
+                if claims:
+                    errors[name] = claims
+            for name, claims in errors.items():
+                if self.blocked() or self.limit():
+                    return
+                print(f"优先处理工作区 {name} 的异常块", flush=True)
+                self.process(self.select(name), claims)
+            self.processing_errors = False
+            self.update()
         for i, name in enumerate(order):
             if self.blocked() or self.limit():
                 return
@@ -665,7 +694,7 @@ class Scheduler:
                 print(f"继续领取工作区 {name}", flush=True)
             self.process(self.select(name))
         # Once around for a fixed budget. In continuous mode, wait for outstanding
-        # leases and revisit returned work without refreshing red-ticket eligibility.
+        # leases and revisit only ordinary returned work.
         if self.args.blocks is not None:
             return
         while not self.blocked():
@@ -678,7 +707,7 @@ class Scheduler:
                 service = Database(name)
                 self.attach(service)
                 state = service.snapshot()
-                available, active = self.available(state, name)
+                available, active = self.available(state)
                 running |= active
                 if available and not self.blocked():
                     self.service = service
@@ -744,9 +773,11 @@ def main():
     stop.add_argument("--until-empty", action="store_true", help="持续跨区领取")
     stop.add_argument("--current-only", action="store_true", help="仅在所选工作区领取，不跨区")
     stop.add_argument("--replace-block", metavar="BLOCK", help="只重标指定的已完成块，校验通过后替换同名结果")
+    p.add_argument("--errors-first", action="store_true", help="本次先处理范围内已有的异常块，再领取普通块")
     p.add_argument("--execute", action="store_true")
     a = p.parse_args()
     if a.replace_block is not None:
+        require(not a.errors_first, "处理异常块不能与指定重标同时使用")
         require(re.fullmatch("[0-9]{3,}", a.replace_block),
                 "请单独指定已完成块的完整编号，例如 037")
         a.blocks = a.workers = 1
@@ -772,7 +803,8 @@ def main():
             check_login(exe)
             (LOCAL / ("STOP-" + a.device)).unlink(missing_ok=True)
             save(INFO, dump(dict(device=a.device, workers=a.workers, batches=a.blocks,
-                                 pid=os.getpid(), workspace=a.workspace, currentOnly=a.current_only, deadline=a.deadline)))
+                                 pid=os.getpid(), workspace=a.workspace, currentOnly=a.current_only,
+                                 deadline=a.deadline, errorsFirst=a.errors_first)))
         return schedule(service, a, exe)
 
 

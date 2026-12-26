@@ -17,6 +17,7 @@ private struct Progress: Decodable {
     let phase: String
     let workspace: String?
     let requeued, probe: Int?
+    let processingErrors: Bool?
     let retryAt: TimeInterval?
     let issued, completed, failed: Int
     let reason: String
@@ -270,6 +271,10 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     var current: Workspace? { workspaces.first { $0.name == selected } }
     var connected: Bool { current?.device != nil && connectionError.isEmpty && !(active && phase == .waiting) }
     var canStart: Bool { !frozen && !fetching && connected && validation == nil }
+    var errorActionHelp: String {
+        let scope = mode == .current ? "当前工作区" : "各工作区"
+        return "处理异常块并开始标注。仅本次先处理\(scope)已有的异常块，再领取普通块。"
+    }
     var scopeDescription: String {
         switch mode {
         case .continuous: return "自动跨工作区领取"
@@ -566,7 +571,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         } else if mode == .timed {
             hint = "按北京时间停领，已领的块继续处理并提交。"
         } else {
-            hint = "普通块优先，首次失败的块排到队尾。"
+            hint = "首次失败排到队尾，默认跳过标红的块。"
         }
         return Feedback(.white, Phase.ready.rawValue, hint, Phase.ready.symbol)
     }
@@ -658,6 +663,8 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             } else if state?.phase == "revisit" {
                 phase = .revisit
                 message = "其他设备还有在途块。发现交回的任务后自动接续。"
+            } else if let s = state, s.processingErrors == true {
+                message = s.issued == 0 ? "正在核对异常块…" : "\(actual) · 处理异常块，已领 \(s.issued) 块，完成 \(s.completed) 块"
             } else if let s = state, s.issued > 0 {
                 message = "\(actual) · 已领 \(s.issued) 块，完成 \(s.completed) 块"
                     + (s.failed > 0 ? "，未完成 \(s.failed) 块" : "")
@@ -705,18 +712,19 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             discover()
         }
     }
-    func arguments(start: Bool) -> [String]? {
+    func arguments(start: Bool, errorsFirst: Bool = false) -> [String]? {
         if !start { return ["stop"] }
         guard let count = number(workers), canStart else { return nil }
         var args = ["start", "--workspace", selected, "--workers", String(count),
                     "--owner-pid", String(ProcessInfo.processInfo.processIdentifier)]
+        if errorsFirst { args.append("--errors-first") }
         if mode == .current { args.append("--current-only") }
         if mode == .timed { args += ["--deadline", String(cutoff)] }
         if mode == .fixed, let n = number(batches) { args += ["--blocks", String(n)] }
         return args
     }
-    func act(start: Bool) {
-        guard !busy, active != start, let args = arguments(start: start) else { return }
+    func act(start: Bool, errorsFirst: Bool = false) {
+        guard !busy, active != start, let args = arguments(start: start, errorsFirst: errorsFirst) else { return }
         if start { remember() }
         busy = true
         notice = start ? "正在启动…" : "正在停止领取…"
@@ -886,6 +894,7 @@ private struct StatusStrip: View {
 }
 
 private struct ProgressSummary: View {
+    @ObservedObject var model: Controller
     let workspace: Workspace
 
     private func metric(_ title: String, _ count: Int, _ color: Color) -> some View {
@@ -931,6 +940,23 @@ private struct ProgressSummary: View {
                 metric("待领取", workspace.pending, Brand.pending)
                 Brand.line.frame(width: 1, height: 33)
                 metric("异常", workspace.errors, Signal.red.mark)
+                    .padding(.trailing, 30)
+                    .frame(maxWidth: .infinity)
+                    .overlay(alignment: .trailing) {
+                        Button { model.act(start: true, errorsFirst: true) } label: {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Brand.accent)
+                                .frame(width: 26, height: 26)
+                                .background(Brand.selector, in: Circle())
+                                .overlay(Circle().strokeBorder(Brand.outline))
+                                .frame(width: 32, height: 36).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).disabled(!model.canStart)
+                        .accessibilityLabel("处理异常块")
+                        .accessibilityHint(model.errorActionHelp)
+                        .help(model.errorActionHelp)
+                    }
             }.padding(.top, 16)
         }.monospacedDigit()
     }
@@ -1096,7 +1122,7 @@ private struct Panel: View {
         VStack(spacing: 10) {
             workspaceSelector
             if model.connected, let workspace = model.current {
-                ProgressSummary(workspace: workspace)
+                ProgressSummary(model: model, workspace: workspace)
             } else {
                 emptyProgress
             }
@@ -1191,6 +1217,7 @@ private struct Panel: View {
                 Button { model.act(start: true) } label: {
                     Label("开始标注", systemImage: "play.fill")
                 }.buttonStyle(ActionStyle(primary: true)).disabled(!model.canStart)
+                    .help("开始标注，跳过标红的异常块")
             }
             Button { model.act(start: false) } label: {
                 Label("停止领取", systemImage: "stop.fill")
@@ -1369,6 +1396,9 @@ private struct Panel: View {
                 model.phase = .running
                 model.message = "2026 · 已领 12 块，完成 8 块"
             }
+            if dest.contains("errorsrun") {
+                model.message = "2026 · 处理异常块，已领 2 块，完成 1 块"
+            }
             if dest.contains("wait") {
                 model.phase = .waiting
                 model.message = "暂停领取，5 分钟内尝试恢复当前任务。"
@@ -1441,7 +1471,7 @@ private struct Panel: View {
             if dest.contains("badcount") { model.batches = "0" }
             if dest.contains("invalid") { model.workers = "0" }
             if dest.contains("update") {
-                model.pendingUpdate = UpdatePlan(current:"2.1.2",latest:"2.1.3",ticket:"demo",notes:"",app:true)
+                model.pendingUpdate = UpdatePlan(current:"2.2.1",latest:"2.2.2",ticket:"demo",notes:"",app:true)
             }
             window.appearance = NSAppearance(named: dest.contains("dark") ? .darkAqua : .aqua)
             if setupOnly { window.setContentSize(host.fittingSize) }

@@ -155,6 +155,20 @@ portal.main()"""
             assert not proxy.drop and proxy.log.count("claim")==1 and time.time()>=end
             assert scalar(db,"SELECT count(*) FROM results WHERE ws=%s",names[1])==2
             print("PASS  正式包定时领取，到点只核对已分配任务并收尾，未补领")
+            assert scalar(db,"SELECT count(*) FROM tasks WHERE state='error'")==2
+            proxy.drop={"claim","finish"}
+            run(worker,"start","--workspace",names[1],"--workers","2","--blocks","1","--errors-first")
+            info=json.loads((local/"scheduler.json").read_bytes())
+            assert info["errorsFirst"]
+            pid=info["pid"]
+            wait_until(done,40)
+            assert not proxy.drop
+            assert scalar(db,"SELECT state FROM tasks WHERE ws=%s AND batch='003'",names[1])=="done"
+            assert scalar(db,"SELECT count(*) FROM attempts WHERE batch='003'")==1
+            assert scalar(db,"SELECT (entry->>'calls')::int FROM attempts WHERE batch='003'")==2
+            assert "完成 0 块" in run(scripts/"run.py","--workspace",names[0],"--blocks","1","--execute").decode()
+            assert scalar(db,"SELECT state FROM tasks WHERE ws=%s AND batch='003'",names[0])=="error"
+            print("PASS  签名包默认跳过红块，手动重试共用限额，500 篇分两次调用，丢失回执仍只结算一块")
             for temp in ("inflight","outbox"):
                 assert not list((local/temp).glob("**/*"))
             assert [p.read_bytes() for p in files]==preserved
@@ -179,8 +193,11 @@ if __name__=="__main__":
     p.add_argument("--upgrade-from",type=Path)
     args=p.parse_args()
     with cluster() as (sock,db),local_api(sock) as (port,proxy), \
-            check.fixture(db,2,width=500),check.fixture(db,2,width=500), \
+            check.fixture(db,3,width=500),check.fixture(db,3,width=500), \
             tempfile.TemporaryDirectory(prefix=".ai4s-qa-",dir=Path.home()) as td:
+        db.execute("""UPDATE tasks SET t=t||jsonb_build_object(
+            'status','error','claim',repeat('b',32),'started',1,'ended',2,'failures',2,'device','test-0')
+            WHERE batch='003'""")
         db.execute("UPDATE workspaces SET synthetic=false WHERE revision='test'")
         db.commit()
         try:

@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from common import SIZE, dump, identity, manifest, require, sha, workspace
+from common import dump, identity, manifest, require, sha, workspace
 from monitor import initial, totals
 from validate import inputs
 
@@ -21,7 +21,7 @@ def load_manifest(name, raw):
     first = 1
     for i, info in enumerate(m["batches"].values(), 1):
         require(info["first"] == first and info["stride"] == 1, "Invalid row order")
-        require(0 < info["bytes"] <= 32 * 1024**2 and (i == len(m["batches"]) or info["count"] == SIZE),
+        require(0 < info["bytes"] <= 32 * 1024**2 and (i == len(m["batches"]) or info["count"] == m["size"]),
                 "Invalid block size")
         first += info["count"]
     return m

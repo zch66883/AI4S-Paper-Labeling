@@ -73,6 +73,8 @@ def query(path, data=None, token=None, binary=False, timeout=15, connection=None
     conn = (PrivateAPI(sockets(info)[1], timeout) if info else
             http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout))
     headers = {"Content-Type": "application/json"}
+    if path.endswith("/claim"):
+        headers["X-AI4S-Subbatches"] = "1"
     if token:
         headers["Authorization"] = "Bearer " + token
     try:
@@ -220,11 +222,13 @@ class Database:
         return self.recover(lambda timeout: query(self.path + action, payload, self.token,
                                                   action == "batch", timeout, self.connection), action=action)
 
-    def reserve(self, n, cancelled, eligible, replacement):
+    def reserve(self, n, cancelled, error_claims, replacement):
         if cancelled():
             return []
         payload = dict(identity=self.version, count=min(n, 64), request_id=uuid.uuid4().hex,
-                       eligible=eligible or {}, replacement=replacement)
+                       replacement=replacement)
+        if error_claims is not None:
+            payload.update(errors_only=True, eligible=error_claims)
         sent = False
         def issue(timeout):
             nonlocal sent

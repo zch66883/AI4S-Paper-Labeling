@@ -106,12 +106,37 @@ def test(q,w,sid,tokens,base='http://api:8000/'):
     print('Unique settled:',n,'and 8 repeated reports, no duplicate charges')
     target=ts[0]
     repl=receive(1,replacement=[target['batch'],target['claim']])[0]
-    request('finish',1,ticket=ticket(repl),error='simulated_failure')
+    for _ in range(2):
+        demand(request('finish',1,ticket=ticket(repl),error='simulated_failure')['status']=='pending')
     demand(q.execute('select count(*) from results where ws=%s',(w,)).fetchone()[0]==n)
     second = receive(0)[0]
     demand(second["batch"]==target["batch"] and second["failures"]==1)
     demand(request("finish",ticket=ticket(second),error="simulated_failure")["status"]=="error")
-    demand(not receive(0,eligible={target["batch"]:target["claim"]}))
+    eligible = {second["batch"]:second["claim"]}
+    demand(not receive(0,eligible=eligible))  # Old clients include this automatically.
+    demand(not receive(1))
+    demand(not receive(0,errors_only=True,eligible={target["batch"]:target["claim"]}))
+    request("claim",count=1,request_id=uuid.uuid4().hex,errors_only="true",eligible=eligible,expected=422)
+    request("claim",count=1,request_id=uuid.uuid4().hex,errors_only=True,eligible=eligible,
+            replacement=[target["batch"],target["claim"]],expected=422)
+    key=uuid.uuid4().hex
+    demand(not request("claim",count=1,request_id=key,eligible=eligible))
+    demand(not request("claim",count=1,request_id=key,eligible=eligible,errors_only=False))
+    request("claim",count=1,request_id=key,eligible=eligible,errors_only=True,expected=409)
+    # Two Macs retry the same frozen claim. Only one can win and a new
+    # failure must not be eligible again under either original request.
+    red = many(lambda i:receive(i,errors_only=True,eligible=eligible),[0,1])
+    demand(sum(map(len,red))==1)
+    idx=0 if red[0] else 1
+    retry=red[idx][0]
+    demand(retry["batch"]==second["batch"] and retry["failures"]==2)
+    demand(request("finish",idx,ticket=ticket(retry),error="again")["status"]=="error")
+    demand(not receive(1-idx,errors_only=True,eligible=eligible))
+    demand(not receive(0))
+    demand(q.execute("SELECT (t->>'failures')::int FROM tasks WHERE ws=%s AND batch=%s",
+                     (w,retry["batch"])).fetchone()[0]==3)
+    demand(q.execute("SELECT count(*) FROM results WHERE ws=%s",(w,)).fetchone()[0]==n)
+    print("Shared failure count, legacy exclusion, request replay and exclusive opt-in retry passed")
     demand(not q.execute('select 1 from progress where name=%s',(w,)).fetchone())
     print('Failed replacement retained original result; synthetic rows excluded from dashboard')
     q.execute('update workspaces set enabled=false where name=%s and synthetic',(w,));q.commit()

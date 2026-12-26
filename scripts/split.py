@@ -18,7 +18,7 @@ def index(folder, name):
         require(path.name == f"{i:03d}.jsonl", "分块文件须从 001.jsonl 连续编号")
         data = path.read_bytes()
         count = len(data.splitlines())
-        require(0 < count <= SIZE and (count == SIZE or i == len(blocks)), "请按每块 500 行分块")
+        require(0 < count <= SIZE and (count == SIZE or i == len(blocks)), f"请按每块 {SIZE} 行分块")
         entries[path.stem] = dict(count=count, first=total+1, stride=1, bytes=len(data), sha256=sha(data))
         h.update(data)
         total += count

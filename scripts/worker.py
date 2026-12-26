@@ -22,18 +22,20 @@ def metadata():
     return json.loads(INFO.read_bytes()) if INFO.exists() else {}
 
 
-def command(device, workers, batches, workspace, owner, current_only=False, deadline=None):
+def command(device, workers, batches, workspace, owner, current_only=False, deadline=None, errors_first=False):
     limit = ["--current-only"] if current_only else (
         ["--until-empty"] if batches is None else ["--blocks", str(batches)])
     if deadline is not None:
         limit = ["--deadline", str(deadline)]
+    if errors_first:
+        limit.append("--errors-first")
     if owner:
         limit.extend(["--owner-pid", str(owner)])
     return [sys.executable, "-E", "-s", "-B", "-u", str(ROOT / "scripts" / "run.py"),
             "--device", device, "--workspace", workspace, "--workers", str(workers), *limit, "--execute"]
 
 
-def start(device, workers, batches=None, workspace=YEAR, owner=None, current_only=False, deadline=None):
+def start(device, workers, batches=None, workspace=YEAR, owner=None, current_only=False, deadline=None, errors_first=False):
     require(deadline is None or (batches is None and not current_only), "定时领取不能同时指定其他模式")
     require(deadline is None or time.time() < deadline <= 253402214400, "请设置有效且尚未到达的截止时间。")
     require(not current_only or batches is None, '当前工作区模式不能同时指定块数')
@@ -54,17 +56,20 @@ def start(device, workers, batches=None, workspace=YEAR, owner=None, current_onl
         # The child inherits the lock, but no terminal or parent output pipes.
         # Exiting releases the lock, even if the process was killed unexpectedly.
         with log.open("xb") as stream:
-            child = subprocess.Popen(command(device, workers, batches, workspace, owner, current_only, deadline), cwd=ROOT,
+            child = subprocess.Popen(command(device, workers, batches, workspace, owner, current_only, deadline, errors_first), cwd=ROOT,
                                      stdin=subprocess.DEVNULL, stdout=stream,
                                      stderr=subprocess.STDOUT, start_new_session=True,
                                      env=dict(os.environ, AI4S_SCHEDULER_FD=str(lock.fileno())),
                                      pass_fds=(lock.fileno(),))
         save(INFO, dump(dict(device=device, workers=workers, batches=batches, pid=child.pid, log=log.name,
-                             workspace=workspace, owner=owner, currentOnly=current_only, deadline=deadline)))
+                             workspace=workspace, owner=owner, currentOnly=current_only, deadline=deadline,
+                             errorsFirst=errors_first)))
         how = "仅当前工作区" if current_only else (
             "持续跨区领取" if batches is None else f"跨区合计最多领取 {batches} 块")
         if deadline is not None:
             how = "跨工作区领取至北京时间 " + datetime.fromtimestamp(deadline, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+        if errors_first:
+            how += "，本次先处理异常块"
         print(f"已启动独立调度进程 {child.pid}，工作区 {workspace}，设备 {device}，并发 {workers}，{how}。")
         print(f"日志 {log}")
 
@@ -101,6 +106,8 @@ def status(stop=False):
                 phase = {"waiting":"等待服务器重连", "offline":"离线，等待网络恢复",
                          "cooldown":"暂停领取", "probe":"单 Agent 试领", "delivering":"核对待提交结果",
                          "revisit":"等待任务交回", "model_wait":"等待模型服务恢复"}.get(current["phase"], phase)
+                if current.get("processingErrors") and current["phase"] == "running":
+                    phase = "正在处理异常块"
         print(f"{phase}　设备 {info['device']}　并发 {info['workers']}")
         if running and closing:
             print("不再补领，等待已领取任务结束。")
@@ -121,6 +128,7 @@ def main():
     p.add_argument("--workers", type=int, default=CONFIG["default_workers"])
     p.add_argument("--workspace", default=YEAR, help="起始工作区，自动接续后续工作区")
     p.add_argument("--owner-pid", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--errors-first", action="store_true", help="本次先处理范围内已有的异常块，再领取普通块")
     limits = p.add_mutually_exclusive_group()
     limits.add_argument("--deadline", type=int, help="截止时刻的 Unix 秒数，到点停止跨区补领")
     limits.add_argument("--current-only", action="store_true", help="只处理当前工作区")
@@ -129,7 +137,8 @@ def main():
     limits.add_argument("--batches", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
     if args.action == "start":
-        start(args.device, args.workers, args.batches, args.workspace, args.owner_pid, args.current_only, args.deadline)
+        start(args.device, args.workers, args.batches, args.workspace, args.owner_pid,
+              args.current_only, args.deadline, args.errors_first)
     elif args.action == "recover":
         recover()
     else:

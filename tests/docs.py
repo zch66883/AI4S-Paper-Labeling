@@ -22,7 +22,7 @@ def check_handoff(text, version):
         require(re.search(rf"^- {field}\s+\S", latest, re.MULTILINE),
                 f"AGENTS.md 最新发布记录缺少「{field}」说明")
     body = text.partition("\n## 发布记录\n")[0]
-    for filename in ("database", "queue_rules", "recovery", "workset", "enrollment",
+    for filename in ("subbatches", "database", "queue_rules", "recovery", "workset", "enrollment",
                      "board", "cache_lifecycle", "sync_concurrency", "desktop", "offline", "update","continuity","real_timing","deadline","bundle"):
         require(f"tests/{filename}.py" in body and (ROOT/f"tests/{filename}.py").is_file(),
                 "发布测试缺少 "+filename)
@@ -36,7 +36,7 @@ def check_reader(text):
     area = text.split(begin)[1].split(end)[0]
     require("releases/latest/download/AI4S-Paper-Labeling-macOS.zip" in area, "缺少用户下载入口")
     for word in ("已连接", "未连接", "复制本机公钥", "导入接入文件", "持续领取", "当前工作区", "指定块数", "定时领取", "截止时间",
-                 "首次", "第二次", "自动更新", "进度看板", "(AGENTS.md)"):
+                 "首次", "第二次", "默认跳过", "处理异常块", "圆形 ▶", "自动更新", "进度看板", "(AGENTS.md)"):
         require(word in text, "缺少用户说明 "+word)
     for old in ("git clone", "gh auth", "monitor/progress", "--retry-errors", "重试异常块开关", "接续顺序", "git push"):
         require(old not in text, "用户指南含过时步骤 "+old)

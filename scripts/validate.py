@@ -3,7 +3,7 @@ import argparse
 import json
 import re
 from pathlib import Path
-from common import ROOT, YEAR, RULE, PROMPT, dump, manifest, records, require
+from common import ROOT, SIZE, YEAR, RULE, PROMPT, dump, manifest, records, require
 
 REPAIR_LIMIT = 10
 REPAIR = ROOT / "rules" / "补标提示词.md"
@@ -46,20 +46,61 @@ def inputs(batch, m, raw=None):
     return [(paper.get("id"), paper) for paper in map(json.loads, records(batch, m, raw))]
 
 
-def make_input(rows, errors=None):
-    indexes = sorted(errors) if errors is not None else range(1, len(rows)+1)
-    instructions = [RULE.read_text(encoding="utf-8").strip(),
-                    PROMPT.read_text(encoding="utf-8").format(count=len(indexes)).strip()]
+MAX_CHARS = 900_000
+
+
+class PaperTooLong(ValueError):
+    """A complete single record cannot fit. Never discard text to make it fit."""
+
+
+class InputRejected(Exception):
+    """The CLI refused the input length before returning an answer."""
+
+
+def _instructions(errors):
+    texts = [RULE.read_text(encoding="utf-8").strip(),
+             PROMPT.read_text(encoding="utf-8").strip()]
     if errors is not None:
-        instructions.append(REPAIR.read_text(encoding="utf-8").format(count=len(indexes)).strip())
-    body = []
+        texts.append(REPAIR.read_text(encoding="utf-8").strip())
+    return texts
+
+
+def _header(texts, count):
+    return "\n\n".join([texts[0], *(s.format(count=count) for s in texts[1:])]) + "\n"
+
+
+def _lines(rows, errors, indexes):
     for i in indexes:
-        _, paper = rows[i-1]
-        entry = [i, paper]
+        entry = [i, rows[i-1][1]]
         if errors is not None:
             entry.append(errors[i])
-        body.append(json.dumps(entry, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
-    return ("\n\n".join(instructions) + "\n" + "\n".join(body) + "\n").encode()
+        yield i, json.dumps(entry, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+
+
+def make_input(rows, errors=None, indexes=None):
+    if indexes is None:
+        indexes = sorted(errors) if errors is not None else range(1, len(rows)+1)
+    header = _header(_instructions(errors), len(indexes))
+    return (header + "".join(line for _, line in _lines(rows, errors, indexes))).encode()
+
+
+def plan(rows, errors=None):
+    """Return disjoint groups of original 1-based positions. Count the exact CLI text."""
+    indexes = sorted(errors) if errors is not None else range(1, len(rows)+1)
+    texts = _instructions(errors)
+    groups, group, used = [], [], 0
+    for i, line in _lines(rows, errors, indexes):
+        length = len(_header(texts, len(group)+1)) + used + len(line)
+        if group and (len(group) >= SIZE or length > MAX_CHARS):
+            groups.append(group)
+            group, used = [], 0
+        if not group and len(_header(texts, 1)) + len(line) > MAX_CHARS:
+            raise PaperTooLong(f"第 {i} 篇单独输入仍超限")
+        group.append(i)
+        used += len(line)
+    if group:
+        groups.append(group)
+    return groups
 
 
 def check(item, key, expected):
@@ -114,18 +155,45 @@ def partition(raw, indexes):
     return good, errors
 
 
+def _pass(rows, call, errors=None):
+    good, bad = {}, {}
+
+    def run_group(indexes):
+        prompt = make_input(rows, errors, indexes)
+        require(len(prompt.decode("utf-8")) <= MAX_CHARS, "输入长度校验失败")
+        try:
+            answer = call(prompt)
+        except InputRejected:
+            if len(indexes) == 1:
+                raise PaperTooLong(f"第 {indexes[0]} 篇单独输入仍超限") from None
+            mid = len(indexes)//2
+            run_group(indexes[:mid])
+            run_group(indexes[mid:])
+            return
+        # A reply can only set positions within this call, never those of another group.
+        valid, invalid = partition(answer, indexes)
+        good.update(valid)
+        bad.update(invalid)
+
+    for indexes in plan(rows, errors):
+        run_group(indexes)
+    return good, bad
+
+
 def annotate(rows, call):
-    good, errors = partition(call(make_input(rows)), range(1, len(rows)+1))
+    good, errors = _pass(rows, call)
     require(len(errors) <= REPAIR_LIMIT, f"异常 {len(errors)} 篇，超过 {REPAIR_LIMIT} 篇，整块失败")
     if errors:
-        fixed, remaining = partition(call(make_input(rows, errors)), errors)
+        fixed, remaining = _pass(rows, call, errors)
         require(not remaining, f"补标后仍有 {len(remaining)} 篇异常，整块失败")
         good.update(fixed)
+    require(set(good) == set(range(1, len(rows)+1)), "分批合并后位置不完整")
     results = []
     for i, (paper_id, _) in enumerate(rows, 1):
         fixed = good[i]["fixed"]
         labels = [] if fixed == [EXCLUDE] else sorted(fixed, key=lambda t: t not in ARTICLE_TYPES)
         results.append(dict(id=paper_id, fixed=labels, dynamic=good[i]["dynamic"]))
+    validate(encode(results), [paper_id for paper_id, _ in rows])
     return results
 
 

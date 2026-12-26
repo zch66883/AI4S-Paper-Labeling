@@ -204,7 +204,7 @@ def lifecycle(db, port, proxy):
             proxy.drop = {"claim", "finish"}
             summary = c.run("--blocks", "4", "--workers", "4")
             assert "完成 4 块" in summary and "连接中断" in summary and not proxy.drop
-            assert len(list(c.local.glob("started-*"))) == 4
+            assert len(list(c.local.glob("started-*"))) == 8
             assert not list(c.local.glob("inflight/*/ticket.json"))
             assert scalar(db, "SELECT count(*) FROM attempts WHERE ws=%s", w) == 4
             assert scalar(db, "SELECT count(*) FROM results WHERE ws=%s", w) == 4
@@ -229,7 +229,7 @@ def lifecycle(db, port, proxy):
             c.mode("bad10")
             c.run("--blocks", "1")
             assert scalar(db, "SELECT count(*) FROM tasks WHERE ws=%s AND state='done'", w) == 4
-            assert scalar(db, "SELECT max((entry->>'calls')::int) FROM attempts WHERE ws=%s", w) == 2
+            assert scalar(db, "SELECT max((entry->>'calls')::int) FROM attempts WHERE ws=%s", w) == 3
             c.clean()
             print("PASS failed re-label retains history, targeted retry and 10-position repair")
         finally:

@@ -19,7 +19,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from board import dashboard_rows
 from common import CONFIG, sha
-from validate import encode,validate
+from validate import REPAIR_LIMIT, encode, validate
 
 TTL=CONFIG['lease_seconds']
 def pool(name,n):
@@ -100,7 +100,11 @@ def now(db):
     return db.execute("select floor(extract(epoch from clock_timestamp()))::bigint as n").fetchone()['n']
 
 def digest(obj):
-    return sha(json.dumps(obj.model_dump(mode='json'),sort_keys=True,allow_nan=False,separators=(',',':')).encode())
+    data = obj.model_dump(mode='json')
+    # Keep normal requests replayable across the upgrade, including old eligible lists.
+    if data.get("errors_only") is False:
+        del data["errors_only"]
+    return sha(json.dumps(data,sort_keys=True,allow_nan=False,separators=(',',':')).encode())
 
 @contextmanager
 def access(ws,key,identity=None):
@@ -115,10 +119,12 @@ def access(ws,key,identity=None):
 @app.get('/v1/{ws}/snapshot')
 def snapshot(ws:str,key=Depends(fingerprint)):
     with access(ws,key) as (db,device):
-        manifest=db.execute('select manifest from workspaces where name=%s',(ws,)).fetchone()['manifest']
-        rows=db.execute('select batch,t from tasks where ws=%s order by batch::int',(ws,)).fetchall()
-        return dict(manifest=base64.b64encode(manifest).decode(),device=device,
-                    tasks={r['batch']:r['t'] for r in rows},now=now(db))
+        # One statement so readers cannot mix an old manifest with a new queue.
+        snapshot = db.execute("""SELECT manifest,
+            (SELECT jsonb_object_agg(batch,t) FROM tasks WHERE ws=%s) AS tasks
+            FROM workspaces WHERE name=%s""", (ws,ws)).fetchone()
+        return dict(manifest=base64.b64encode(snapshot["manifest"]).decode(), device=device,
+                    tasks=snapshot["tasks"] or {}, now=now(db))
 
 class Message(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True,allow_inf_nan=False)
@@ -128,6 +134,7 @@ class Reserve(Message):
     request_id:str=Field(pattern=r'^[0-9a-f]{32}$')
     count:int=Field(ge=1,le=64)
     eligible:dict[str,str]=Field(default_factory=dict)
+    errors_only:bool=Field(default=False,strict=True)
     replacement:tuple[str,str] | None=None
     model_config=ConfigDict(strict=False,extra='forbid')
 
@@ -146,7 +153,8 @@ class Report(Read):
     items:list[dict] | None=Field(default=None,max_length=CONFIG['batch_size'])
     error:str | None=Field(default=None,min_length=1,max_length=256)
     usage:dict[str,int]=Field(default_factory=dict)
-    calls:int=Field(default=0,ge=0,le=2)
+    # Two attempts per node of a binary split tree, including the repair pass.
+    calls:int=Field(default=0,ge=0,le=4*(CONFIG["batch_size"]+REPAIR_LIMIT))
     seconds:float | None=Field(default=None,ge=0,le=1e7)
 
 def failed_task(t, n, reason):
@@ -167,7 +175,8 @@ def expire(db,ws,n):
     return [r['batch'] for r in stale]
 
 @app.post('/v1/{ws}/claim')
-def claim(ws:str,r:Reserve,key=Depends(fingerprint)):
+def claim(ws:str,r:Reserve,request:Request,key=Depends(fingerprint)):
+    check(not (r.errors_only and r.replacement),422,"incompatible claim modes")
     with access(ws,key,r.identity) as (db,device):
         args=(ws,device,r.request_id)
         created=db.execute("""insert into requests(ws,device,request,digest) values(%s,%s,%s,%s)
@@ -176,35 +185,55 @@ def claim(ws:str,r:Reserve,key=Depends(fingerprint)):
             prior=db.execute('select digest,reply from requests where ws=%s and device=%s and request=%s',args).fetchone()
             check(prior['digest']==digest(r),409,'request id conflict')
             return prior['reply']
+        # During a controlled reblock, leave heartbeat/finish and replay available.
+        if not db.execute("SELECT pg_try_advisory_xact_lock_shared(300,hashtext(%s)) AS ok",
+                          (ws,)).fetchone()["ok"]:
+            db.execute("UPDATE requests SET reply='[]' WHERE ws=%s AND device=%s AND request=%s",args)
+            return []
+        version = db.execute("SELECT identity,manifest FROM workspaces WHERE name=%s",(ws,)).fetchone()
+        check(r.identity == version["identity"],409,"workspace version mismatch")
+        # Older clients can safely keep processing the smaller, single-call jobs.
+        skip = [] if request.headers.get("x-ai4s-subbatches") == "1" else (
+            json.loads(version["manifest"]).get("needs_subbatches", []))
         n=now(db)
         expire(db,ws,n)
         if r.replacement:
             b,old=r.replacement
+            check(b not in skip,409,"client update required")
             rows=db.execute("""select batch,t from tasks where ws=%s and batch=%s and state='done'
                 and t->>'claim'=%s for update skip locked""",(ws,b,old)).fetchall()
             check(len(rows)==1,409,'replacement target changed')
+        elif r.errors_only:
+            # Older clients send eligible automatically. Only an explicit retry
+            # may claim errors, and only while the original claim is unchanged.
+            rows = db.execute("""
+                SELECT batch,t FROM tasks
+                WHERE ws=%s AND batch <> ALL(%s::text[]) AND state='error'
+                  AND (%s::jsonb ->> batch)=t->>'claim'
+                ORDER BY (t->>'ended')::bigint NULLS LAST, batch::int
+                LIMIT %s FOR UPDATE SKIP LOCKED
+            """, (ws,skip,Jsonb(r.eligible),r.count)).fetchall()
         else:
             # Keep new work and retries in separate rounds. A late failure may still
             # be reported by another Mac, so normal claims must also have finished.
             rows = db.execute("""
                 SELECT batch,t FROM tasks
-                WHERE ws=%s AND state='pending' AND coalesce((t->>'failures')::int,0)=0
+                WHERE ws=%s AND batch <> ALL(%s::text[]) AND state='pending' AND coalesce((t->>'failures')::int,0)=0
                 ORDER BY batch::int LIMIT %s FOR UPDATE SKIP LOCKED
-            """, (ws,r.count)).fetchall()
+            """, (ws,skip,r.count)).fetchall()
             if not rows:
                 rows = db.execute("""
                     SELECT batch,t FROM tasks
-                    WHERE ws=%s
-                      AND ((state='pending' AND (t->>'failures')::int=1)
-                        OR (state='error' AND (%s::jsonb ->> batch)=t->>'claim'))
+                    WHERE ws=%s AND batch <> ALL(%s::text[])
+                      AND state='pending' AND (t->>'failures')::int=1
                       AND NOT EXISTS (
                         SELECT 1 FROM tasks fresh
                         WHERE fresh.ws=%s AND fresh.state IN ('pending','running')
                           AND coalesce((fresh.t->>'failures')::int,0)=0
                       )
-                    ORDER BY (state='error'), (t->>'ended')::bigint NULLS LAST, batch::int
+                    ORDER BY (t->>'ended')::bigint NULLS LAST, batch::int
                     LIMIT %s FOR UPDATE SKIP LOCKED
-                """, (ws,Jsonb(r.eligible),ws,r.count)).fetchall()
+                """, (ws,skip,ws,r.count)).fetchall()
         tickets=[]
         for row in rows:
             prior = row["t"]

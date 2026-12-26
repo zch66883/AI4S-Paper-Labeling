@@ -23,6 +23,7 @@ scenario = r'''
         }
         try await waitFor { !model.connected }
         precondition(!model.canStart && model.connectionTitle == "未连接" && model.automatic)
+        precondition(model.arguments(start:true,errorsFirst:true) == nil)
         precondition(model.taskFeedback.tone == .gray && model.setupFeedback.tone == .white)
         precondition(Set(Phase.allCases.map(\.tone)) == Set(Signal.allCases))
         for phase in Phase.allCases {
@@ -71,11 +72,14 @@ scenario = r'''
         precondition(model.taskFeedback.detail.contains("2 块") && model.canStart)
         model.batches = "5"
         precondition(model.canStart && model.taskFeedback.detail.contains("5 块") && model.arguments(start:true)!.suffix(2)==["--blocks","5"])
+        precondition(model.arguments(start:true,errorsFirst:true)!.suffix(3)==["--errors-first","--blocks","5"])
+        precondition(!model.arguments(start:true)!.contains("--errors-first"))
         model.mode = .timed
         model.batches = "0"
         model.deadline = Date().addingTimeInterval(-90)
         precondition(!model.canStart && model.validation!.contains("截止时间") && model.arguments(start:true)==nil)
         precondition(model.taskFeedback.tone == .red && model.taskFeedback.detail == model.validation)
+        precondition(model.arguments(start:true,errorsFirst:true) == nil)
         // Beijing dates must map to the same absolute instant either side of
         // daylight saving elsewhere. Include a day/year rollover and hidden seconds.
         let iso = ISO8601DateFormatter()
@@ -92,6 +96,7 @@ scenario = r'''
         let target = (Int(Date().timeIntervalSince1970)/60+90)*60
         model.deadline = Date(timeIntervalSince1970:Double(target+59))
         precondition(model.canStart && model.taskFeedback.detail.contains("北京时间") && model.scopeDescription.contains("跨工作区"))
+        precondition(model.arguments(start:true,errorsFirst:true)!.suffix(3)==["--errors-first","--deadline",String(target)])
         let timed = model.arguments(start:true)!
         precondition(timed.suffix(2)==["--deadline",String(target)] && !timed.contains("--blocks") && !timed.contains("--current-only"))
         model.remember()
@@ -102,13 +107,18 @@ scenario = r'''
         model.mode = .current
         model.batches = "0"
         precondition(model.canStart && model.scopeDescription.contains(first))
+        precondition(model.errorActionHelp.contains("当前工作区"))
+        precondition(model.arguments(start:true,errorsFirst:true)!.suffix(2)==["--errors-first","--current-only"])
         precondition(model.arguments(start:true)!.contains("--current-only") && !model.arguments(start:true)!.contains("--blocks"))
         model.remember()
         precondition(Controller(root,defaults:preferences,load:false).mode == .current)
         model.batches = "5"
         model.mode = .continuous
         precondition(model.taskFeedback.detail.contains("队尾") && !model.arguments(start:true)!.contains("--blocks") && !model.arguments(start:true)!.contains("--current-only"))
-        print("PASS  未连接禁止领取、导入凭证、已连接、跨区重新核验、块数校验")
+        precondition(model.errorActionHelp.contains("各工作区"))
+        precondition(model.arguments(start:true,errorsFirst:true)!.last == "--errors-first")
+        precondition(model.arguments(start:false,errorsFirst:true)==["stop"])
+        print("PASS  未连接禁止领取、导入凭证、已连接、跨区重新核验、块数校验和一次性异常优先参数")
         let update = UpdatePlan(current:"2.1.1",latest:"2.1.2",ticket:"test",notes:"更新内容",app:true)
         model.presentUpdate(update)
         precondition(model.updateDialog?.plan?.ticket=="test" && model.updateDialog!.text.contains("更新内容"))
@@ -147,6 +157,17 @@ scenario = r'''
         let local = root.appendingPathComponent(".local")
         let infoFile = local.appendingPathComponent("scheduler.json")
         let stateFile = local.appendingPathComponent("run-state.json")
+        model.mode = .fixed
+        model.batches = "2"
+        model.act(start:true,errorsFirst:true)
+        try await waitFor { model.active && model.message.contains("处理异常块") }
+        precondition(!model.canStart && model.arguments(start:true,errorsFirst:true)==nil)
+        try await waitFor { model.active && model.message.contains("已领 2 块") }
+        precondition(!model.message.contains("处理异常块"))
+        try await waitFor { model.phase == .done && !model.active }
+        precondition(model.message.contains("完成 2 块"))
+        precondition(!model.arguments(start:true)!.contains("--errors-first"))
+        print("PASS  异常块按钮先处理红块再领取普通块，两阶段不能重复启动，下次恢复默认")
         let pid = ProcessInfo.processInfo.processIdentifier
         let fakeInfo: [String:Any] = ["pid":pid,"device":"wait","workers":1,"workspace":first]
         let fakeState: [String:Any] = ["pid":pid,"phase":"waiting","issued":1,"completed":0,"failed":0,"reason":""]
@@ -264,6 +285,9 @@ def test(folder):
     sp.run(["swiftc", "-D", "TEST_CONTROLLER", "-parse-as-library", "-swift-version", "5", "-target",
             arch+"-apple-macosx13.0", str(swift), "-o",str(binary)], check=True)
     with cluster() as (sock,db), local_api(sock) as (port,_), check.fixture(db,4) as first, check.fixture(db,2) as second:
+        db.execute("""UPDATE tasks SET t=t || jsonb_build_object(
+            'status','error','claim',repeat('a',32),'device','test-1','failures',2,'started',1,'ended',2)
+            WHERE ws=%s AND batch='004'""",(first[0],))
         db.execute("UPDATE workspaces SET synthetic=false WHERE revision='test'")
         db.commit()
         try:
@@ -273,7 +297,9 @@ def test(folder):
             p=sp.run([binary],cwd=folder,env=dict(c.env,TZ="America/Los_Angeles"),capture_output=True,timeout=95)
             print(p.stdout.decode())
             assert p.returncode==0,(p.returncode,p.stderr.decode()[:1500])
-            assert scalar(db,"SELECT count(*) FROM results WHERE ws=%s",first[0])==1
+            assert scalar(db,"SELECT count(*) FROM results WHERE ws=%s",first[0])==3
+            assert scalar(db,"SELECT state FROM tasks WHERE ws=%s AND batch='004'",first[0])=="done"
+            assert scalar(db,"SELECT state FROM tasks WHERE ws=%s AND batch='003'",first[0])=="pending"
             assert scalar(db,"SELECT count(*) FROM requests WHERE ws=%s",second[0])==0
             c.clean()
         finally:
