@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
@@ -131,7 +132,11 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
-def scan(paths, db=None, *, write=False, limit=None, report=None, inbox=False):
+def paper_key(value):
+    return hashlib.sha256(encoded(value).encode("utf-8")).digest()
+
+
+def scan(paths, db=None, *, write=False, limit=None, report=None, inbox=None):
     stats = dict(total=0, no_abstract=0, excluded=0, duplicate=0, added=0)
     source = hashlib.sha256()
     unique = set()
@@ -157,7 +162,7 @@ def scan(paths, db=None, *, write=False, limit=None, report=None, inbox=False):
                 data = line.encode("utf-8")
                 if len(data) > push.MAX_BYTES or (limit and len(line) > limit):
                     fail(f"第 {file_no} 个文件第 {position} 篇单篇超限，请核对原始数据。")
-                key = hashlib.sha256(encoded(paper["id"]).encode("utf-8")).digest()
+                key = paper_key(paper["id"])
                 if write:
                     duplicate = not db.execute("INSERT OR IGNORE INTO seen VALUES(?)", (key,)).rowcount
                 else:
@@ -166,9 +171,13 @@ def scan(paths, db=None, *, write=False, limit=None, report=None, inbox=False):
                     unique.add(key)
                 if duplicate:
                     stats["duplicate"] += 1
+                    if inbox:
+                        inbox.link(key, None)
                     continue
                 if write:
-                    db.execute("INSERT INTO pending(line) VALUES(?)", (data,))
+                    seq = db.execute("INSERT INTO pending(line) VALUES(?)", (data,)).lastrowid
+                    if inbox:
+                        inbox.link(key, seq)
                 stats["added"] += 1
         except UploadError:
             raise
@@ -310,21 +319,51 @@ def preview(paths, folder=None, ws=None, **opts):
         return dict(scan(paths, db, **opts), **pending(db))
 
 
-def stamp(path):
-    info = path.stat()
-    if path.is_symlink() or not path.is_file():
+def stamp(path, root=None):
+    # A download can replace an intermediate directory after discovery. Never
+    # follow a new symlink when reading a source or moving it out of the inbox.
+    if root is not None and (root not in path.parents or Path(os.path.realpath(path.parent)) != path.parent):
+        fail("文件夹位置已变化，已保留原文件。")
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
         fail("请使用普通文件，不能使用链接。")
     return encoded([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
 
 
-def source_files(folder):
+def source_files(folder, stop=None, *, skipped=None):
+    """One root-first snapshot for one workspace. Ignore links and our hidden staging trees."""
     if not folder.is_dir():
         fail("未找到监控文件夹，请检查路径或磁盘连接。")
-    return sorted((p for p in folder.iterdir()
-                   if p.suffix.lower() in (".json", ".jsonl")
-                   and not p.name.startswith(".") and not p.is_symlink() and p.is_file()
-                   and not p.name.lower().endswith((".device.json", ".upload.json"))
-                   and p.name.lower() != "database.json"), key=lambda p: p.name)
+
+    def on_error(exc):
+        if not exc.filename or Path(exc.filename) == folder:
+            raise exc
+        if isinstance(exc, FileNotFoundError):
+            return  # A downloader removed a temporary directory during the walk.
+        if skipped is None:
+            raise exc
+        skipped(Path(exc.filename))
+
+    result = []
+    for current, dirs, names in os.walk(folder, topdown=True, onerror=on_error, followlinks=False):
+        if stop and stop():
+            return []
+        parent = Path(current)
+        dirs[:] = sorted(name for name in dirs if not name.startswith(".")
+                         and not name.lower().endswith((".app", ".download", ".part"))
+                         and not (parent/name).is_symlink())
+        for name in sorted(names):
+            if stop and stop():
+                return []
+            lower = name.lower()
+            if (name.startswith(".") or lower == "database.json" or
+                    lower.endswith((".device.json", ".upload.json")) or
+                    not lower.endswith((".json", ".jsonl"))):
+                continue
+            path = parent/name
+            if not path.is_symlink() and path.is_file():
+                result.append(path)
+    return result
 
 
 def collect(db, folder, limit, report, stop, mirror=None):
@@ -332,12 +371,17 @@ def collect(db, folder, limit, report, stop, mirror=None):
     stats = scan([])
     stats.update(files=0, unchanged=0, invalid=0, issue="")
     candidates = {}
-    for path in source_files(folder):
-        if mirror and mirror.skip(path):
-            continue
+    sources = mirror.discover(folder, stop) if mirror else source_files(folder, stop)
+    for path in sources:
+        if stop and stop():
+            break
         try:
-            candidates[path] = stamp(path)
-        except OSError:
+            initial = stamp(path, folder)
+            if mirror and mirror.skip(path, initial):
+                stats["unchanged"] += 1
+                continue
+            candidates[path] = initial
+        except (OSError, UploadError):
             continue
     # Compare all candidate files over a shared quiet period. Slow, partial
     # transfers also have to pass full JSON parsing and a post-read stat.
@@ -352,28 +396,30 @@ def collect(db, folder, limit, report, stop, mirror=None):
         stats["files"] += 1
         key = hashlib.sha256(os.fsencode(path.absolute())).digest()
         try:
-            before = stamp(path)
+            before = stamp(path, folder)
             if before != initial:
                 fail("文件仍在写入，稍后再试。")
             if not mirror and db.execute("SELECT stamp FROM sources WHERE k=?", (key,)).fetchone() == (before,):
                 stats["unchanged"] += 1
                 continue
             with db:
-                part = scan([path], db, write=True, limit=limit, report=report, inbox=bool(mirror))
+                if mirror:
+                    mirror.begin_file(path, before)
+                part = scan([path], db, write=True, limit=limit, report=report, inbox=mirror)
                 if mirror and not part["total"]:
                     fail("空文件留在原处，等待下一次检查。")
-                if stamp(path) != before:
+                if stamp(path, folder) != before:
                     fail("读取期间文件仍在更新。")
                 if not mirror:
                     db.execute("INSERT OR REPLACE INTO sources VALUES(?,?)", (key, before))
-            if mirror:
-                mirror.consumed[path] = before
             for field in ("total","no_abstract","excluded","duplicate","added"):
                 stats[field] += part[field]
         except (UploadError, OSError) as exc:
             stats["invalid"] += 1
+            if mirror:
+                mirror.invalid(path, initial)
             if not stats["issue"]:
-                name = "".join(c for c in path.name if c.isprintable())[:40]
+                name = "".join(c for c in str(path.relative_to(folder)) if c.isprintable())[-60:]
                 reason = str(exc) if isinstance(exc, UploadError) else "读取失败，请核对文件权限。"
                 stats["issue"] = name + " · " + reason
     return stats
@@ -453,7 +499,9 @@ def drain(db, ws, paths, transport, *, flush, expected, ticket, watch,
             # One confirmation never authorizes a second short block.
             break
     db.execute("PRAGMA incremental_vacuum(1024)")
-    if check_ids and watch and not stats["stopped"] and (stats["added"] or stats["known"] or stats["sent"]):
+    if check_ids and watch and not stats["stopped"]:
+        # A previous lookup may have been interrupted, or another Mac may
+        # have confirmed the same IDs. Only ask about IDs, never send a short body.
         seqs, body, _, frozen = next_block(db)
         if not frozen and 0 < len(seqs) < SIZE:
             positions = check_ids(ws, [json.loads(row)["id"] for row in body.splitlines()])

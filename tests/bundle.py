@@ -302,17 +302,28 @@ tool.main()"""
             first=scan(*range(500))
             assert first["stats"]["sent"]==300 and first["queues"]["2032"]["manual"]==200
             tail,=inbox.glob("待上传-*.json")
-            assert not input_file.exists() and len(json.loads(tail.read_bytes()))==200
-            assert not scan(*range(600))["queues"]
-            assert not tail.exists() and not list(inbox.glob("*.json"))
+            assert input_file.exists() and len(json.loads(tail.read_bytes()))==200
+            journal=inbox/"Journal"/"2026"
+            journal.mkdir(parents=True)
+            nested=journal/"papers.json"
+            nested.write_bytes(check.dump([dict(id=i,title="T",abstract="Sample") for i in range(550,600)]))
+            combined=scan(*range(550))
+            assert not combined["queues"] and combined["stats"]["sent"]==300
+            assert not combined["visible"]["warning"]
+            assert nested.exists() and input_file.exists() and journal.is_dir()
+            assert len(json.loads(input_file.read_bytes()))==550 and len(json.loads(nested.read_bytes()))==50
+            assert not tail.exists() and not list(inbox.glob("待上传-*.json"))
             assert scan(600,601)["queues"]["2032"]["manual"]==2
             ticket=watch("status")["queues"]["2032"]["ticket"]
             final=watch("flush","--workspace","2032","--scope",folder_scope,
                         "--session",uuid.uuid4().hex,"--ticket",ticket)
-            assert not final["queues"] and not list(inbox.glob("*.json"))
-            assert db.execute("SELECT nrows FROM ingest_blocks WHERE ws='2032' ORDER BY first_row").fetchall()==[(300,),(300,),(2,)]
+            assert not final["queues"] and list(inbox.glob("*.json"))==[input_file]
+            nested.write_bytes(check.dump([dict(id=i,title="T",abstract="Sample") for i in range(702,902)]))
+            assert not scan(*range(602,702))["queues"]
+            assert db.execute("SELECT nrows FROM ingest_blocks WHERE ws='2032' ORDER BY first_row").fetchall()==[(300,),(300,),(2,),(300,)]
+            assert scalar(db,"SELECT ids FROM batches WHERE ws='2032' AND batch='004'")==list(range(602,902))
             assert [p.read_bytes() for p in files]==preserved
-            print("PASS  签名包通过本机专用 SSH 套接字分块并上传，目录剩余、重复文件、手动尾块和设备配置复核")
+            print("PASS  签名包经本机专用 SSH 套接字上传，合并嵌套同名文件，保留手动尾块并独立追加，设备配置不变")
             assert "已移除" in admin("revoke","qa-mac")
             assert "qa-mac" not in admin("list")
             # Use the executable entry point here to check the user-facing denial.

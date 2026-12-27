@@ -92,8 +92,8 @@ def main(context=production):
         push.validate_workspace(args.workspace)
         require((args.action == "scan") == bool(args.folder), "请选择专用论文文件夹。")
         require((args.action == "flush") == bool(args.ticket), "请先确认要手动上传的尾块。")
-        if args.folder:
-            watched = args.folder.resolve()
+        watched = args.folder.resolve() if args.folder else None
+        if watched:
             require(watched.is_dir() and LOCAL.resolve() != watched and LOCAL.resolve() not in watched.parents,
                     "请选择单独保存论文的文件夹，不能选应用状态目录。")
         stop = LOCAL / ("import-" + args.session + ".stop")
@@ -117,9 +117,9 @@ def main(context=production):
         try:
             # Never move real files on an old, disabled or unauthorized service.
             # No paper or identifier leaves the Mac during this preflight.
-            if (args.folder and relay.source_files(args.folder)) or args.action != "scan":
+            if (watched and mirror.discover(watched, stop.exists)) or args.action != "scan":
                 lookup(send, args.workspace, [])
-            result["stats"] = relay.process(folder, args.workspace, [], send, watch=args.folder,
+            result["stats"] = relay.process(folder, args.workspace, [], send, watch=watched,
                 ticket=args.ticket, flush=args.action == "flush", report=update,
                 stop=stop.exists, limit=limit, mirror=mirror, check_ids=lambda w,ids: lookup(send,w,ids))
         except Stopped:

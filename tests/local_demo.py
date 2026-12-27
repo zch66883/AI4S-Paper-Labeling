@@ -47,7 +47,7 @@ def smoke(c,db):
         save(inbox/"papers.json",dump([json.loads(row) for row in block("more",100).splitlines()]))
         reply=read_folder()
         assert reply["sent"]==300 and not reply["pending"] and not tail.exists()
-        assert not list(inbox.glob("*.json"))
+        assert list(inbox.glob("*.json"))==[inbox/"papers.json"]
         wait_until(lambda:state(c).get("completed")==5 and state(c).get("phase")=="listening")
         (c.local/"STOP-demo").touch()
         finished(proc)

@@ -21,14 +21,14 @@ PROGRAM = r'''
         let model = Controller(root,defaults:preferences,load:false)
         let watched = root.appendingPathComponent("测试收件箱",isDirectory:true)
         try FileManager.default.createDirectory(at:watched,withIntermediateDirectories:true)
-        let input = watched.appendingPathComponent("papers.json")
+        var input = watched.appendingPathComponent("papers.json")
         func feed(_ range:Range<Int>) throws {
             let records = range.map { ["id":String($0),"title":"模拟题目","abstract":"模拟摘要","article_type":"unknown"] }
             try JSONSerialization.data(withJSONObject:records).write(to:input,options:.atomic)
         }
         func remaining() throws -> [Int] {
             let files = try FileManager.default.contentsOfDirectory(at:watched,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)
-            return try files.map {
+            return try files.filter { $0.lastPathComponent.hasPrefix("待上传-") }.map {
                 precondition($0.lastPathComponent.hasPrefix("待上传-"))
                 return (try JSONSerialization.jsonObject(with:Data(contentsOf:$0)) as! [Any]).count
             }
@@ -51,26 +51,29 @@ PROGRAM = r'''
         model.inbox.path=watched.path
         model.inbox.interval=1
         try feed(0..<500)
+        let firstFile = input
+        let original = try Data(contentsOf:input)
+        try (input as NSURL).setResourceValue(["用户标签"], forKey:.tagNamesKey)
+        func checkFile(_ file:URL, data:Data, tags:Set<String>) throws {
+            let current = URL(fileURLWithPath:file.path)
+            let actual = try current.resourceValues(forKeys:[.tagNamesKey]).tagNames ?? []
+            let bytes = try Data(contentsOf:current)
+            precondition(bytes == data && Set(actual) == tags,"Unexpected Finder tags: \(actual)")
+        }
         model.beginImport(watch:true)
         precondition(model.inbox.busy && !model.idleForUpdate)
         try await done(model)
         precondition(model.inbox.pending==200 && model.inbox.counts?.sent==300)
         let first = try remaining()
         precondition(first==[200])
-        let staging = try FileManager.default.contentsOfDirectory(at:watched,includingPropertiesForKeys:nil)
-            .first { $0.lastPathComponent.hasPrefix(".ai4s-processed-") }!
-        let staged = InboxFiles(files:[],archive:staging.path,warning:"")
-        let simulatedTrash = root.appendingPathComponent("模拟废纸篓")
-        let refuse = fileCleanup(staged,expectedFolder:root.path) { _ in fatalError("wrong directory") }
-        precondition(!refuse.isEmpty)
-        let denied = fileCleanup(staged,expectedFolder:watched.path,failed:true) { _ in fatalError("incomplete upload") }
-        precondition(!denied.isEmpty)
-        let accepted = fileCleanup(staged,expectedFolder:watched.path) { url in
-            try FileManager.default.moveItem(at:url,to:simulatedTrash)
-        }
-        precondition(accepted.isEmpty && FileManager.default.fileExists(atPath:simulatedTrash.appendingPathComponent("papers.json").path))
+        try checkFile(firstFile,data:original,tags:["用户标签","部分待传"])
         model.showImport=false
+        let newFolder = watched.appendingPathComponent("期刊 A/第 1 期",isDirectory:true)
+        try FileManager.default.createDirectory(at:newFolder,withIntermediateDirectories:true)
+        input = newFolder.appendingPathComponent("papers.json")
         try feed(500..<600)
+        let secondInput = try Data(contentsOf:input)
+        try checkFile(input,data:secondInput,tags:[])
         let start=Date()
         print("PASS  首次立即检查 500 篇，留下 200 篇，关闭面板后继续监控。")
         fflush(stdout)
@@ -82,15 +85,22 @@ PROGRAM = r'''
         try await done(model)
         let second=try remaining()
         precondition(second.isEmpty && model.inbox.pending==0 && model.inbox.counts?.sent==300)
-        print("PASS  满一分钟后自动读取新文件，合并 200 + 100 并上传，原工作区选择未变。")
+        try checkFile(firstFile,data:original,tags:["用户标签","已上传"])
+        try checkFile(input,data:secondInput,tags:["已上传"])
+        precondition(model.inbox.ws=="2032" && model.inbox.path==watched.path)
+        print("PASS  满一分钟后自动读取新建的二级子目录，合并 200 + 100 并上传，原工作区选择未变。")
         fflush(stdout)
         model.stopImport()
         try feed(600..<625)
+        let thirdInput = try Data(contentsOf:input)
         model.tickImport(at:.distantFuture)
         precondition(!model.inbox.busy && !model.inbox.watching && FileManager.default.fileExists(atPath:input.path))
         model.beginImport(watch:false)
         try await done(model)
         precondition(model.inbox.manual==25 && !model.inbox.watching)
+        let tail=try remaining()
+        precondition(tail==[25])
+        try checkFile(input,data:thirdInput,tags:[])
         let other = Controller(root,defaults:preferences,load:false)
         other.openImport()
         try await done(other)
@@ -100,6 +110,8 @@ PROGRAM = r'''
         try await done(other)
         let third=try remaining()
         precondition(third.isEmpty && other.inbox.pending==0 && other.inbox.counts?.sent==25)
+        try checkFile(input,data:thirdInput,tags:["已上传"])
+        print("PASS  Finder 验证原件、用户标签、部分待传、合块后已上传、无标签新文件和手动尾块。")
         try feed(625..<1480)
         other.beginImport(watch:true)
         other.stopImport()

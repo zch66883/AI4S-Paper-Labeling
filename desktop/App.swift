@@ -216,7 +216,7 @@ private struct DeviceKey: Decodable { let key: String }
 private struct Imported: Decodable { let imported: [String] }
 
 #if LOCAL_DEMO
-private let appVersion = "2.4.0 · 本地演示"
+private let appVersion = "2.4.1 · 本地演示"
 private let boardURL = URL(string: "http://127.0.0.1:\(Int(ProcessInfo.processInfo.environment["AI4S_DEMO_PORT"]!)!)/")!
 #else
 private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
@@ -246,7 +246,7 @@ private struct ImportCounts: Decodable {
 }
 private struct InboxFiles: Decodable {
     let files: [String]
-    let archive, warning: String
+    let warning: String
 }
 private struct ImportReply: Decodable {
     let scope: String
@@ -907,7 +907,7 @@ private struct FolderImport {
         panel.allowsMultipleSelection = false
         panel.title = "选择论文文件夹"
         panel.prompt = "选择"
-        panel.message = "请使用只存放同一工作区论文的专用文件夹。处理后，原件会移到废纸篓。"
+        panel.message = "将扫描本层和所有子文件夹。请只放同一工作区的论文。原件保留在原处，Finder 标签显示上传状态。"
         if panel.runModal() == .OK, let location = panel.url {
             inbox.path = location.resolvingSymlinksInPath().path
             inbox.notice = ""
@@ -982,7 +982,6 @@ private struct FolderImport {
         var command = [script, action]
         let ws = inbox.ws
         let root = folder
-        let path = inbox.waiting?.folder ?? inbox.path
         let session = action == "status" ? "" : UUID().uuidString.lowercased().replacingOccurrences(of:"-",with:"")
         if action != "status" {
             guard !inbox.scope.isEmpty && !ws.isEmpty else { return }
@@ -1005,7 +1004,6 @@ private struct FolderImport {
         DispatchQueue.global(qos:.utility).async {
             let (data, error) = callScript(in:root, args:args)
             let reply = try? JSONDecoder().decode(ImportReply.self, from:data)
-            let fileWarning = fileCleanup(reply?.visible, expectedFolder:path, failed:reply?.error != nil)
             DispatchQueue.main.async {
                 let stopping = self.inbox.stopping
                 self.inbox.stopping = false
@@ -1038,7 +1036,7 @@ private struct FolderImport {
                 guard action != "status" else { return }
                 self.inbox.checked = Date()
                 self.inbox.counts = item.stats
-                self.inbox.warning = fileWarning
+                self.inbox.warning = item.visible?.warning ?? ""
                 if let failure = item.error {
                     self.inbox.issue = failure
                     if !failure.hasPrefix("HTTP 429") && !failure.hasPrefix("HTTP 5")
@@ -1067,31 +1065,6 @@ private struct FolderImport {
             }
         }
     }
-}
-
-private func fileCleanup(_ info: InboxFiles?, expectedFolder: String, failed:Bool=false,
-                         trash:((URL) throws -> Void)?=nil) -> String {
-    guard let info else { return "" }
-    #if LOCAL_DEMO || TEST_CONTROLLER || DEBUG
-    if trash == nil { return info.warning }
-    #endif
-    if !info.archive.isEmpty {
-        let src = URL(fileURLWithPath:info.archive)
-        let expected = URL(fileURLWithPath:expectedFolder).resolvingSymlinksInPath().standardizedFileURL
-        let values = try? src.resourceValues(forKeys:[.isSymbolicLinkKey, .isDirectoryKey])
-        guard values?.isSymbolicLink == false && values?.isDirectory == true,
-              src.deletingLastPathComponent().resolvingSymlinksInPath().path == expected.path,
-              src.lastPathComponent.range(of:#"^\.ai4s-processed-[0-9a-f]{32}$"#,options:.regularExpression) != nil
-        else { return "原件位置有变化，未移到废纸篓。" }
-        if failed { return "导入异常，原件保留在 " + src.lastPathComponent }
-        do {
-            if let trash { try trash(src) }
-            else { try FileManager.default.trashItem(at:src, resultingItemURL:nil) }
-        } catch {
-            return "剩余数据已保存。废纸篓不可用，原件保留在 " + src.lastPathComponent
-        }
-    }
-    return info.warning
 }
 
 private func callScript(in root: URL, args: [String]) -> (Data, String?) {
@@ -1428,7 +1401,7 @@ private struct ImportSheet: View {
                 VStack(alignment:.leading,spacing:4) {
                     Text(state.path.isEmpty ? "请选择专用论文文件夹" : URL(fileURLWithPath:state.path).lastPathComponent)
                         .font(.system(size:14,weight:.medium)).lineLimit(1).truncationMode(.middle)
-                    Text(state.path.isEmpty ? "每个文件夹对应一个工作区" : (state.path as NSString).abbreviatingWithTildeInPath)
+                    Text(state.path.isEmpty ? "所有子文件夹共用目标工作区" : (state.path as NSString).abbreviatingWithTildeInPath)
                         .font(.system(size:12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
                 }.help(state.path)
                 Spacer(minLength:6)
@@ -1497,11 +1470,11 @@ private struct ImportSheet: View {
             heading
             options
             VStack(alignment:.leading, spacing:5) {
-                Text("只读取本层 JSON 和 JSONL，按 ID 去重。满 300 篇自动上传，首块可建区。")
+                Text("扫描本层和各级子文件夹的 JSON 和 JSONL，统一去重，满 300 篇自动上传。")
                 #if LOCAL_DEMO
                 Text("不足 300 篇另存为 JSON。演示只处理临时文件，退出后清理。")
                 #else
-                Text("不足 300 篇另存为 JSON。处理完的原件移到废纸篓，未写完的文件保留。")
+                Text("原件留在原处，Finder 标记「已上传」或「部分待传」。余块保存在顶层。")
                 #endif
             }.font(.system(size:12.5)).foregroundStyle(Brand.muted).padding(.horizontal,2)
             summary
