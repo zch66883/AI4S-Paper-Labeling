@@ -24,7 +24,7 @@ def metadata():
 
 
 def command(device, workers, batches, workspace, owner, current_only=False, deadline=None,
-            errors_first=False, stop_on_refresh=False):
+            errors_first=False, stop_on_refresh=False, follow=False):
     limit = ["--current-only"] if current_only else (
         ["--until-empty"] if batches is None else ["--blocks", str(batches)])
     if deadline is not None:
@@ -33,6 +33,8 @@ def command(device, workers, batches, workspace, owner, current_only=False, dead
         limit.append("--errors-first")
     if stop_on_refresh:
         limit.append("--stop-on-refresh")
+    if follow:
+        limit.append("--follow")
     if owner:
         limit.extend(["--owner-pid", str(owner)])
     return [sys.executable, "-E", "-s", "-B", "-u", str(ROOT / "scripts" / "run.py"),
@@ -40,7 +42,8 @@ def command(device, workers, batches, workspace, owner, current_only=False, dead
 
 
 def start(device, workers, batches=None, workspace=YEAR, owner=None, current_only=False,
-          deadline=None, errors_first=False, stop_on_refresh=False):
+          deadline=None, errors_first=False, stop_on_refresh=False, follow=False):
+    require(not follow or batches is None, "指定块数模式不能同时等待新数据")
     require(deadline is None or (batches is None and not current_only), "定时领取不能同时指定其他模式")
     require(deadline is None or time.time() < deadline <= 253402214400, "请设置有效且尚未到达的截止时间。")
     require(not current_only or batches is None, '当前工作区模式不能同时指定块数')
@@ -63,7 +66,7 @@ def start(device, workers, batches=None, workspace=YEAR, owner=None, current_onl
         # Exiting releases the lock, even if the process was killed unexpectedly.
         with log.open("xb") as stream:
             args = command(device, workers, batches, workspace, owner, current_only, deadline,
-                           errors_first, stop_on_refresh)
+                           errors_first, stop_on_refresh, follow)
             child = subprocess.Popen(args, cwd=ROOT,
                                      stdin=subprocess.DEVNULL, stdout=stream,
                                      stderr=subprocess.STDOUT, start_new_session=True,
@@ -71,13 +74,15 @@ def start(device, workers, batches=None, workspace=YEAR, owner=None, current_onl
                                      pass_fds=(lock.fileno(),))
         save(INFO, dump(dict(device=device, workers=workers, batches=batches, pid=child.pid, log=log.name,
                              workspace=workspace, owner=owner, currentOnly=current_only, deadline=deadline,
-                             errorsFirst=errors_first, stopOnRefresh=stop_on_refresh)))
+                             errorsFirst=errors_first, stopOnRefresh=stop_on_refresh, follow=follow)))
         how = "仅当前工作区" if current_only else (
             "持续跨区领取" if batches is None else f"跨区合计最多领取 {batches} 块")
         if deadline is not None:
             how = "跨工作区领取至北京时间 " + datetime.fromtimestamp(deadline, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
         if errors_first:
             how += "，各工作区内先处理异常块"
+        if follow:
+            how += "，空闲时等待新数据"
         if stop_on_refresh:
             how += "，周额度增加时停领"
         print(f"已启动独立调度进程 {child.pid}，工作区 {workspace}，设备 {device}，并发 {workers}，{how}。")
@@ -117,7 +122,7 @@ def status(stop=False):
             if current.get("pid") == info["pid"]:
                 phase = {"waiting":"等待服务器重连", "offline":"离线，等待网络恢复",
                          "cooldown":"暂停领取", "probe":"单 Agent 试领", "delivering":"核对待提交结果",
-                         "quota_check":"正在核对周额度", "revisit":"等待任务交回",
+                         "quota_check":"正在核对周额度", "revisit":"等待任务交回", "listening":"等待新数据",
                          "model_wait":"等待模型服务恢复"}.get(current["phase"], phase)
                 if current.get("processingErrors") and current["phase"] == "running":
                     phase = "正在处理异常块"
@@ -144,6 +149,7 @@ def main():
     p.add_argument("--workspace", default=YEAR, help="起始工作区，自动接续后续工作区")
     p.add_argument("--owner-pid", type=int, help=argparse.SUPPRESS)
     p.add_argument("--errors-first", action="store_true", help="在每个工作区内先处理本轮开始时已有的异常块")
+    p.add_argument("--follow", action="store_true", help="空闲时等待新数据，直到停止或到达截止时间")
     p.add_argument("--stop-on-refresh", action="store_true", help="每次新领取前比较周剩余额度，增加时停领并收尾")
     limits = p.add_mutually_exclusive_group()
     limits.add_argument("--deadline", type=int, help="截止时刻的 Unix 秒数，到点停止跨区补领")
@@ -158,7 +164,7 @@ def main():
         p.error("--claim 与 --output 只用于 archived")
     if args.action == "start":
         start(args.device, args.workers, args.batches, args.workspace, args.owner_pid,
-              args.current_only, args.deadline, args.errors_first, args.stop_on_refresh)
+              args.current_only, args.deadline, args.errors_first, args.stop_on_refresh, args.follow)
     elif args.action == "recover":
         recover()
     else:

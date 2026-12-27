@@ -17,6 +17,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+import uuid
 from unittest.mock import patch
 import zipfile
 
@@ -25,6 +26,8 @@ from enrollment import free_port, sshd
 from automatic_access import create
 from recovery import wait_until
 import devices
+sys.path.insert(0, str(ROOT/"uploader"))
+import push
 
 
 def setup(home):
@@ -66,12 +69,12 @@ def test(db, port, proxy, home, archive, previous):
                  capture_output=True,timeout=timeout)
         assert p.returncode==expected,(p.returncode,p.stderr.decode()[:300])
         return p.stdout
-    def portal(action,*args,expected=0):
+    def portal(action,*args,expected=0,module="portal"):
         # Redirect only SSH's loopback endpoint numbers, in memory. No production
         # host, a user's viewer tunnel, or installed file is touched.
         wrapper=f"""import sys, subprocess
 sys.path.insert(0,{str(scripts)!r})
-import portal
+import {module} as tool
 original=subprocess.run
 def test_ports(args,*a,**kw):
     args=[('127.0.0.1:{client_port}:127.0.0.1:{port}' if v=='127.0.0.1:18080:127.0.0.1:18080'
@@ -80,7 +83,7 @@ def test_ports(args,*a,**kw):
            for v in args]
     return original(args,*a,**kw)
 subprocess.run=test_ports
-portal.main()"""
+tool.main()"""
         return run("-c",wrapper,action,*args,expected=expected)
     def sql(statement):
         row=db.execute(statement).fetchone()[0]
@@ -218,6 +221,98 @@ portal.main()"""
             assert not scalar(db,"SELECT count(*) FROM requests WHERE ws='weekly-0'")
             assert scalar(db,"SELECT count(*) FROM results WHERE ws LIKE %s","weekly-%")==3
             print("PASS  签名包按周额度 18、18、12、13 跨区领取三次，忽略短窗口增长，第四次停领")
+            # Use the signed scheduler, an independent publisher key and the real
+            # 20-second idle interval. Do not special-case the application code.
+            publish_key = home/"upload_ed25519"
+            sp.run(["/usr/bin/ssh-keygen","-q","-t","ed25519","-N","","-f",publish_key],check=True)
+            access = home/"collector.upload.json"
+            assert "已签发" in admin("issue-upload","collector","--workspace","new-zone","--out",
+                                    str(access),key=devices.pubfile(publish_key.with_suffix(".pub")))
+            assert "仅上传" in admin("list")
+            run(worker,"start","--workspace","new-zone","--workers","1","--current-only","--follow")
+            info=json.loads((local/"scheduler.json").read_bytes())
+            pid=info["pid"]
+            assert info["follow"] and info["currentOnly"]
+            def listening(completed):
+                state=json.loads((local/"run-state.json").read_bytes())
+                return state["pid"]==pid and state["phase"]=="listening" and state["completed"]==completed
+            def push_mac(ws, *, denied=False):
+                # Run the delivered CLI with an isolated HOME. Redirect only the
+                # test sshd's permitted API port, leaving the app's tunnel intact.
+                entry = f"import sys; sys.path.insert(0,{str(ROOT/'uploader')!r}); import push; push.PORT={port}; push.main()"
+                p = sp.run([sys.executable,"-E","-s","-B","-c",entry,ws,paper,"--mac"],
+                           cwd=home,env=dict(env,PATH="/usr/bin:/bin"),
+                           capture_output=True,timeout=30)
+                assert b"Bearer " not in p.stderr+p.stdout
+                if denied:
+                    assert p.returncode!=0 and b"403" in p.stderr
+                    return
+                assert p.returncode==0, p.stderr[:250]
+                return json.loads(p.stdout)
+            try:
+                wait_until(lambda:listening(0),12)
+                paper=home/"paper.jsonl"
+                paper.write_bytes(check.dump(dict(id="example",title="Sample",article_type=None,
+                                                 abstract="Synthetic sample only.",keywords=[])))
+                assert "允许上传" in admin("list")
+                assert "已暂停上传" in admin("set-upload","qa-mac","off")
+                assert "上传已暂停" in admin("list")
+                push_mac("new-zone",denied=True)
+                assert next(r for r in json.loads(portal("status","new-zone"))
+                            if r["name"]=="new-zone")["device"]=="qa-mac"
+                assert "已允许上传" in admin("set-upload","qa-mac","on")
+                proxy.drop.add("blocks")
+                uploaded=push_mac("new-zone")
+                assert uploaded["batch"]=="002" and push_mac("new-zone")==uploaded
+                paper.write_bytes(check.dump(dict(id="another",title="Second sample",article_type=None,
+                                                 abstract="Another synthetic sample.",keywords=[])))
+                with patch.object(push,"PORT",port):
+                    receipt=push.push("new-zone",paper,access=access,key=publish_key)
+                assert receipt["batch"]=="003"
+                wait_until(lambda:listening(2),45)
+                assert scalar(db,"SELECT count(*) FROM results WHERE ws='new-zone'")==3
+                assert [p.read_bytes() for p in files]==preserved
+            finally:
+                run(worker,"stop")
+                wait_until(done,12)
+            assert "已撤销上传权限" in admin("revoke","collector")
+            assert "collector" not in admin("list")
+            print("PASS  签名包等待时使用原 Mac 和仅上传机器各追加一块，原进程接续，单独暂停上传不影响标注")
+            assert push_mac("2031")["created_workspace"]
+            # The direct credentials differ. For each workspace the correct
+            # one must be selected, including the non-default second entry.
+            for name in names:
+                assert push_mac(name)["batch"]=="004"
+            assert scalar(db,"SELECT count(*) FROM ingest_blocks WHERE sender='device:qa-mac'")==4
+            assert [p.read_bytes() for p in files]==preserved
+            print("PASS  --mac 复用原设备逐区凭证和 SSH 私钥，创建共享区，未改写接入文件")
+            def watch(action,*args):
+                payload=json.loads(portal(action,*args,module="import_papers"))
+                assert not payload.get("error"),payload.get("error")
+                return payload
+            folder_scope=watch("status")["scope"]
+            inbox=home/"folder"
+            inbox.mkdir(mode=0o700)
+            input_file=inbox/"papers.json"
+            def scan(*inputs):
+                input_file.write_bytes(check.dump([dict(id=i,title="T",abstract="Sample",article_type="unknown",
+                                                   extra=1) for i in inputs]))
+                return watch("scan","--workspace","2032","--scope",folder_scope,
+                             "--folder",inbox,"--session",uuid.uuid4().hex)
+            first=scan(*range(500))
+            assert first["stats"]["sent"]==300 and first["queues"]["2032"]["manual"]==200
+            tail,=inbox.glob("待上传-*.json")
+            assert not input_file.exists() and len(json.loads(tail.read_bytes()))==200
+            assert not scan(*range(600))["queues"]
+            assert not tail.exists() and not list(inbox.glob("*.json"))
+            assert scan(600,601)["queues"]["2032"]["manual"]==2
+            ticket=watch("status")["queues"]["2032"]["ticket"]
+            final=watch("flush","--workspace","2032","--scope",folder_scope,
+                        "--session",uuid.uuid4().hex,"--ticket",ticket)
+            assert not final["queues"] and not list(inbox.glob("*.json"))
+            assert db.execute("SELECT nrows FROM ingest_blocks WHERE ws='2032' ORDER BY first_row").fetchall()==[(300,),(300,),(2,)]
+            assert [p.read_bytes() for p in files]==preserved
+            print("PASS  签名包通过本机专用 SSH 套接字分块并上传，目录剩余、重复文件、手动尾块和设备配置复核")
             assert "已移除" in admin("revoke","qa-mac")
             assert "qa-mac" not in admin("list")
             # Use the executable entry point here to check the user-facing denial.
@@ -233,7 +328,7 @@ if __name__=="__main__":
     p.add_argument("archive",type=Path)
     p.add_argument("--upgrade-from",type=Path)
     args=p.parse_args()
-    with cluster() as (sock,db),local_api(sock) as (port,proxy), \
+    with cluster() as (sock,db),local_api(sock,uploads=True) as (port,proxy), \
             check.fixture(db,3,width=500),check.fixture(db,3,width=500), \
             tempfile.TemporaryDirectory(prefix=".ai4s-qa-",dir=Path.home()) as td:
         db.execute("""UPDATE tasks SET t=t||jsonb_build_object(

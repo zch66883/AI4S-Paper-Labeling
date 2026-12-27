@@ -11,6 +11,7 @@ from fastapi import FastAPI, Depends, Header, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 from psycopg import Error
 from psycopg.rows import dict_row
@@ -19,6 +20,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from board import dashboard_rows, effective_state
 from common import CONFIG, sha
+import ingest
 from validate import REPAIR_LIMIT, encode, validate
 
 TTL=CONFIG['lease_seconds']
@@ -29,12 +31,26 @@ def pool(name,n):
         check=ConnectionPool.check_connection)
 
 workers,readers=pool('worker',5),pool('viewer',2)
+publishers=pool('ingest',2) if Path('/run/secrets/ingest').is_file() else None
 @asynccontextmanager
-async def lifespan(_):
+async def lifespan(application):
     workers.open(wait=True,timeout=15)
     readers.open(wait=True,timeout=15)
-    try: yield
+    try:
+        with workers.connection() as db:
+            migrations = db.execute(
+                """SELECT to_regclass('public.ingest_blocks') IS NOT NULL AS ready,
+                          to_regclass('public.ingest_device_access') IS NOT NULL AS devices,
+                          to_regprocedure('public.ingest_matches(text,jsonb)') IS NOT NULL AS matches""").fetchone()
+            application.state.appends = migrations["ready"]
+        if publishers:
+            if not application.state.appends or not migrations["devices"] or not migrations["matches"]:
+                raise RuntimeError("Apply ingest.sql before enabling uploads")
+            publishers.open(wait=True,timeout=15)
+        yield
     finally:
+        if publishers:
+            publishers.close()
         readers.close()
         workers.close()
 
@@ -111,16 +127,61 @@ def digest(obj):
     # Keep normal requests replayable across the upgrade, including old eligible lists.
     if data.get("errors_only") is False:
         del data["errors_only"]
+    if data.get("max_batch") is None:
+        data.pop("max_batch", None)
     return sha(json.dumps(data,sort_keys=True,allow_nan=False,separators=(',',':')).encode())
 
+def commit_upload(key, ws, upload_id, body, relay, manual):
+    result = ingest.publish(publishers, key, ws, upload_id, body, relay=relay, manual=manual)
+    # A slow dashboard read must never block the asynchronous API event loop.
+    with cache_lock:
+        cache.clear()
+    return result
+
+
+@app.post('/v1/ingest/{ws}/known')
+async def lookup_ids(ws:str, request:Request, key=Depends(fingerprint)):
+    check(publishers is not None, 503, "uploads disabled")
+    check(request.headers.get('content-type', '').split(';')[0].strip().lower() == 'application/json',
+          415, 'expected application/json')
+    check(ingest.SLOTS.acquire(blocking=False), 429, "upload busy")
+    try:
+        return await run_in_threadpool(ingest.known_ids, publishers, key, ws, await request.body())
+    finally:
+        ingest.SLOTS.release()
+
+
+@app.post('/v1/ingest/{ws}/blocks')
+@app.post('/v1/ingest/{ws}/append')
+async def upload(ws:str, request:Request, manual:bool=False, key=Depends(fingerprint)):
+    check(publishers is not None, 503, "uploads disabled")
+    check(request.headers.get('content-type', '').split(';')[0].strip().lower() == 'application/x-ndjson',
+          415, 'expected application/x-ndjson')
+    check(ingest.SLOTS.acquire(blocking=False), 429, "upload busy")
+    try:
+        body = await request.body()
+        return await run_in_threadpool(commit_upload, key, ws, request.headers.get('idempotency-key', ''),
+                                       body, request.url.path.endswith("/append"), manual)
+    finally:
+        ingest.SLOTS.release()
+
 @app.get('/v1/access')
-def workspace_access(key=Depends(fingerprint)):
+def workspace_access(key=Depends(fingerprint), updates:bool=False):
     """Only additional grants for this token. Never expose other tokens or their digests."""
     with workers.connection() as db:
         row = db.execute("""SELECT device, ARRAY(
             SELECT ws FROM automatic_access WHERE fingerprint=c.fingerprint ORDER BY ws DESC
         ) AS workspaces FROM credentials c WHERE fingerprint=%s""", (key,)).fetchone()
         check(row, 403, 'invalid credential')
+        if updates and app.state.appends:
+            # Head numbers only. Each snapshot and claim separately authenticates
+            # the target workspace with its own direct or automatic credential.
+            rows = db.execute("""SELECT i.ws,max(i.batch::int) AS last FROM ingest_blocks i
+                JOIN workspaces w ON w.name=i.ws AND w.enabled
+                WHERE i.ws=ANY(%s::text[]) OR i.ws IN (
+                    SELECT ws FROM credentials WHERE device=%s)
+                GROUP BY i.ws""", (row["workspaces"],row["device"])).fetchall()
+            row["heads"] = {r["ws"]:r["last"] for r in rows}
         return row
 
 
@@ -146,11 +207,21 @@ def unsupported(request, manifest):
 def snapshot(ws:str,request:Request,key=Depends(fingerprint)):
     with access(ws,key) as (db,device):
         # One statement so readers cannot mix an old manifest with a new queue.
+        extend = app.state.appends and request.headers.get("x-ai4s-append") == "1"
+        extra = """, (SELECT jsonb_agg(jsonb_build_object(
+                    'batch',batch,'first',first_row,'count',nrows,'bytes',nbytes,'sha256',dig)
+                    ORDER BY batch::int) FROM ingest_blocks
+                    WHERE ws=w.name AND NOT created_workspace) AS additions""" if extend else ""
         snapshot = db.execute("""SELECT manifest,
-            (SELECT jsonb_object_agg(batch,t) FROM tasks WHERE ws=%s) AS tasks
-            FROM workspaces WHERE name=%s""", (ws,ws)).fetchone()
+            (SELECT jsonb_object_agg(batch,t) FROM tasks WHERE ws=w.name) AS tasks"""
+            + extra + " FROM workspaces w WHERE name=%s", (ws,)).fetchone()
         data = dict(manifest=base64.b64encode(snapshot["manifest"]).decode(), device=device,
                     tasks=snapshot["tasks"] or {}, now=now(db))
+        if extend:
+            data["additions"] = snapshot["additions"] or []
+        elif app.state.appends:
+            base = json.loads(snapshot["manifest"])["batches"]
+            data["tasks"] = {b:t for b,t in data["tasks"].items() if b in base}
         skipped = unsupported(request, snapshot["manifest"])
         if skipped:
             data["unsupported"] = skipped
@@ -163,6 +234,7 @@ class Message(BaseModel):
 class Reserve(Message):
     request_id:str=Field(pattern=r'^[0-9a-f]{32}$')
     count:int=Field(ge=1,le=64)
+    max_batch:int | None=Field(default=None,ge=1,le=2147483647,strict=True)
     eligible:dict[str,str]=Field(default_factory=dict)
     errors_only:bool=Field(default=False,strict=True)
     replacement:tuple[str,str] | None=None
@@ -231,13 +303,17 @@ def claim(ws:str,r:Reserve,request:Request,key=Depends(fingerprint)):
             return []
         version = db.execute("SELECT identity,manifest FROM workspaces WHERE name=%s",(ws,)).fetchone()
         check(r.identity == version["identity"],409,"workspace version mismatch")
+        # Never lease a batch published after the client's authenticated snapshot.
+        # Old clients only understand the original, immutable base manifest.
+        ceiling = r.max_batch or len(json.loads(version["manifest"])["batches"])
         # Older clients can safely keep processing the smaller, single-call jobs.
         skip = unsupported(request, version["manifest"])
         n=now(db)
         expire(db,ws,n)
         if r.replacement:
             b,old=r.replacement
-            check(b not in skip,409,"client update required")
+            check(b.isascii() and b.isdigit() and len(b) <= 10 and int(b) <= ceiling
+                  and b not in skip,409,"client update required")
             rows=db.execute("""select batch,t from tasks where ws=%s and batch=%s and state='done'
                 and t->>'claim'=%s for update skip locked""",(ws,b,old)).fetchall()
             check(len(rows)==1,409,'replacement target changed')
@@ -246,34 +322,34 @@ def claim(ws:str,r:Reserve,request:Request,key=Depends(fingerprint)):
             # may claim errors, and only while the original claim is unchanged.
             rows = db.execute("""
                 SELECT batch,t FROM tasks
-                WHERE ws=%s AND batch <> ALL(%s::text[]) AND state='error'
+                WHERE ws=%s AND batch::int<=%s AND batch <> ALL(%s::text[]) AND state='error'
                   AND (%s::jsonb ->> batch)=t->>'claim'
                 ORDER BY (t->>'ended')::bigint NULLS LAST, batch::int
                 LIMIT %s FOR UPDATE SKIP LOCKED
-            """, (ws,skip,Jsonb(r.eligible),r.count)).fetchall()
+            """, (ws,ceiling,skip,Jsonb(r.eligible),r.count)).fetchall()
         else:
             # Keep new work and retries in separate rounds. A late failure may still
             # be reported by another Mac, so normal claims must also have finished.
             rows = db.execute("""
                 SELECT batch,t FROM tasks
-                WHERE ws=%s AND batch <> ALL(%s::text[]) AND state='pending'
+                WHERE ws=%s AND batch::int<=%s AND batch <> ALL(%s::text[]) AND state='pending'
                   AND coalesce((t->>'failures')::int,0)=0 AND NOT (t ? 'requeued')
                 ORDER BY batch::int LIMIT %s FOR UPDATE SKIP LOCKED
-            """, (ws,skip,r.count)).fetchall()
+            """, (ws,ceiling,skip,r.count)).fetchall()
             if not rows:
                 rows = db.execute("""
                     SELECT batch,t FROM tasks
-                    WHERE ws=%s AND batch <> ALL(%s::text[])
+                    WHERE ws=%s AND batch::int<=%s AND batch <> ALL(%s::text[])
                       AND state='pending' AND ((t->>'failures')::int=1 OR t ? 'requeued')
                       AND NOT EXISTS (
                         SELECT 1 FROM tasks fresh
-                        WHERE fresh.ws=%s AND fresh.state IN ('pending','running')
+                        WHERE fresh.ws=%s AND fresh.batch::int<=%s AND fresh.state IN ('pending','running')
                           AND fresh.batch <> ALL(%s::text[])
                           AND coalesce((fresh.t->>'failures')::int,0)=0 AND NOT (fresh.t ? 'requeued')
                       )
                     ORDER BY (t->>'ended')::bigint NULLS LAST, batch::int
                     LIMIT %s FOR UPDATE SKIP LOCKED
-                """, (ws,skip,ws,skip,r.count)).fetchall()
+                """, (ws,ceiling,skip,ws,2147483647 if r.max_batch else ceiling,skip,r.count)).fetchall()
         tickets=[]
         for row in rows:
             prior = row["t"]

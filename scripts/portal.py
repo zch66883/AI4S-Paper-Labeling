@@ -8,7 +8,7 @@ import sys
 
 from common import BUNDLED, LOCAL, dump, require, save, workspace
 from tunnel import device_key, open_tunnel, profile, validate_profile
-from dbclient import Database, SETTINGS, additional, entries, listing, parse_entry
+from dbclient import Database, SETTINGS, additional, entries, listing, parse_entry, progress_counts
 
 
 def import_device(source):
@@ -68,7 +68,11 @@ def status(selected=None):
     target = next((s for s in spaces if s["name"] == selected), spaces[0])
     # The UI reports Connected only after authenticating. Checking never reserves a block.
     client = Database(target["name"], entry=assigned[target["name"]])
-    client.snapshot(timeout=6)
+    snapshot = client.snapshot(timeout=6)
+    # A block can finish between dashboard refreshes. Reuse this authenticated
+    # read, so a just-drained workspace doesn't display the earlier pending count.
+    if "additions" in snapshot:
+        target.update(progress_counts(snapshot["tasks"].values(), snapshot["now"], "status"))
     target["device"] = client.device
     return spaces
 

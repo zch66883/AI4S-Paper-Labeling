@@ -32,6 +32,13 @@ def workspace(name):
     return name
 
 
+def upload_workspace(name):
+    """Names accepted from external publishers, including years and named collections."""
+    require(len(workspace(name)) <= 64 and name[0].isalnum()
+            and all(c.isalnum() or c in "._-" for c in name), "上传工作区名称无效")
+    return name
+
+
 def state_path(name):
     return STATE if name == YEAR else f"monitor/workspaces/{workspace(name)}/progress.json"
 

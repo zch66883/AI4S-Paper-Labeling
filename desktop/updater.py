@@ -117,6 +117,7 @@ def prepare_app(directory, plan):
     for component in ("config.json", "scripts/worker.py", "scripts/run.py", "scripts/portal.py",
                       "scripts/tunnel.py", "scripts/resilience.py", "scripts/quota.py", "scripts/dbclient.py",
                       "scripts/monitor.py", "scripts/validate.py", "scripts/common.py",
+                      "scripts/import_papers.py", "uploader/push.py", "uploader/relay.py", "uploader/inbox.py",
                       "rules/标注提示词.md", "rules/补标提示词.md"):
         require((resources/component).is_file(), "安装包缺少客户端组件。")
     config = json.loads((resources / "config.json").read_bytes())

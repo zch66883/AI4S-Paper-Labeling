@@ -41,9 +41,11 @@ data = sys.stdin.buffer.read().decode()
 rows = [json.loads(x) for x in data.splitlines() if x.startswith("[")]
 assert len(rows) and all(len(r) in (2,3) for r in rows)
 assert all(isinstance(r[1], dict) and "id" in r[1] for r in rows)
-if len(rows)>1:
+if len(rows)>1 and "extra" in rows[0][1]:
     assert any(r[1].get("extra")=="sample_title" for r in rows)
     if rows[0][0] == 1: assert "abstract" not in rows[0][1]
+elif len(rows)>1:
+    assert all(set(r[1])=={"id","title","article_type","abstract","keywords"} for r in rows)
 out = pathlib.Path(argv[argv.index("-o")+1])
 local=out.parents[2]
 test=(local/"mode").read_text() if (local/"mode").exists() else ""

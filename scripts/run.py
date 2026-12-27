@@ -364,6 +364,7 @@ class Scheduler:
         self.last_beat = time.time()
         self.next_beat = time.monotonic() + HEARTBEAT
         self.last_ui = None
+        self.idle_read = False
         self.attach(service)
 
     def attach(self, service):
@@ -371,7 +372,7 @@ class Scheduler:
         service.on_outage = self.outage
         # Finish or recover a reservation already sent even after Stop. When the
         # grace period expires, explicit Stop also ends unattended reconnects.
-        service.cancel_wait = lambda: bool(self.abort()) or (self.offline and self.stop.exists()) or (
+        service.cancel_wait = lambda: bool(self.abort()) or ((self.offline or self.idle_read) and self.stop.exists()) or (
             self.deadline_reached() and (self.offline or not self.active))
 
     def deadline_reached(self):
@@ -619,6 +620,7 @@ class Scheduler:
             require(old and old["status"] == "done", "请指定一个已完成块的编号")
             replacement = (self.args.replace_block, old["claim"])
         exhausted = False
+        next_refresh = time.monotonic() + policy.REVISIT
         while True:
             self.renew()
             # Process every available report before filling any new slots.
@@ -636,6 +638,13 @@ class Scheduler:
             probe = self.breaker.until is not None
             if probe or self.breaker.round:
                 free = min(1, free) if not self.pending else 0
+            # A long-running block must not keep the other slots idle after an
+            # upload. Refresh the authenticated ceiling before requesting work.
+            if (exhausted and self.pending and free > 0 and not retrying and not self.blocked()
+                    and error_claims is None and not replacement and self.service.max_batch is not None
+                    and time.monotonic() >= next_refresh):
+                exhausted = not self.available(self.service.snapshot())[0]
+                next_refresh = time.monotonic() + policy.REVISIT
             if free > 0 and not exhausted and not retrying and not self.blocked():
                 if probe:
                     if not self.available(self.service.snapshot(), error_claims)[0]:
@@ -694,6 +703,15 @@ class Scheduler:
             self.update()
         return self.service.snapshot()
 
+    def read_while_idle(self, operation):
+        # There is no uncertain claim or in-flight lease during discovery.
+        # A manual stop can therefore cancel a network retry immediately.
+        self.idle_read = True
+        try:
+            return operation()
+        finally:
+            self.idle_read = False
+
     def drain_workspace(self, state):
         """Finish the local queue and its returns before moving to another workspace."""
         while not self.blocked() and not self.limit():
@@ -728,15 +746,11 @@ class Scheduler:
         # where we must never discover or schedule other workspaces.
         self.grants = {**original, first: self.service.entry}
 
-        def refresh():
-            # Only between workspaces, with no active leases. The progress cache
-            # can be up to 10s behind the authenticated grant list.
-            extra = additional(original, optional=True)
-            self.grants.update(extra)
-            return [name for name in extra if name not in order]
-
         if not single and not self.blocked():
-            extra = refresh()
+            # The progress cache can lag behind the authenticated grant list.
+            added = additional(original, optional=True)
+            self.grants.update(added)
+            extra = [name for name in added if name not in order]
             if len(self.grants) > 1 and not self.blocked():
                 spaces = self.service.recover(lambda timeout: listing(min(8, timeout)))
                 names = [s["name"] for s in spaces if s["name"] in self.grants and not s.get("issue")]
@@ -758,25 +772,50 @@ class Scheduler:
                 claims = self.error_claims(self.client(name).snapshot())
                 if claims:
                     errors[name] = claims
-        for i, name in enumerate(order):
-            if self.blocked() or self.limit():
-                return
-            if i:
-                print(f"继续领取工作区 {name}", flush=True)
-            self.processing_errors = name in errors
-            state = self.select(name)
-            if self.processing_errors:
-                print(f"优先处理工作区 {name} 的异常块", flush=True)
-                self.process(state, errors[name])
-                self.processing_errors = False
-                self.update()
+        seen = {}
+        while not self.blocked() and not self.limit():
+            for name in order:
                 if self.blocked() or self.limit():
                     return
-                state = self.service.snapshot()
-            self.drain_workspace(state)
-            if (not single and self.args.blocks is None and i == len(order) - 1
-                    and not self.blocked()):
-                order.extend(refresh())
+                if name != self.service.name:
+                    print(f"继续领取工作区 {name}", flush=True)
+                self.processing_errors = name in errors
+                state = self.read_while_idle(lambda: self.select(name)) if self.args.follow else self.select(name)
+                if self.processing_errors:
+                    print(f"优先处理工作区 {name} 的异常块", flush=True)
+                    self.process(state, errors.pop(name))
+                    self.processing_errors = False
+                    self.update()
+                    if self.blocked() or self.limit():
+                        return
+                    state = self.service.snapshot()
+                self.drain_workspace(state)
+                seen[name] = len(self.service.m["batches"])
+            if self.blocked() or self.args.blocks is not None:
+                return
+            if single:
+                if not self.args.follow:
+                    return
+                self.update("listening")
+                self.pause(policy.REVISIT)
+                continue  # Never discover another workspace in current-only mode.
+            # Only revisit a completed workspace when its last published block
+            # advanced. No cached dashboard reads, no idle claim or model calls.
+            heads = {}
+            if self.args.follow:
+                extra = self.read_while_idle(lambda: self.service.recover(lambda timeout: additional(
+                    original, timeout=min(6,timeout), heads=heads)))
+            else:
+                extra = additional(original, optional=True, heads=heads)
+            self.grants.update(extra)
+            order = [w for w in extra if w not in seen]
+            order.extend(w for w in sorted(heads, reverse=True)
+                         if w in self.grants and w not in order and heads[w] > seen.get(w, 0))
+            if not order:
+                if not self.args.follow:
+                    return
+                self.update("listening")
+                self.pause(policy.REVISIT)
 
     def run(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -832,9 +871,12 @@ def main():
     stop.add_argument("--current-only", action="store_true", help="仅在所选工作区领取，不跨区")
     stop.add_argument("--replace-block", metavar="BLOCK", help="只重标指定的已完成块，校验通过后替换同名结果")
     p.add_argument("--errors-first", action="store_true", help="在每个工作区内先处理本轮开始时已有的异常块")
+    p.add_argument("--follow", action="store_true", help="没有任务时等待新工作区和新块，遵守当前范围和截止时间")
     p.add_argument("--stop-on-refresh", action="store_true", help="每次新领取前比较周剩余额度，增加时停领并收尾")
     p.add_argument("--execute", action="store_true")
     a = p.parse_args()
+    require(not a.follow or (a.blocks is None and a.replace_block is None),
+            "等待新数据不能与指定块数或指定重标同时使用")
     if a.replace_block is not None:
         require(not a.errors_first, "处理异常块不能与指定重标同时使用")
         require(re.fullmatch("[0-9]{3,}", a.replace_block),
@@ -865,7 +907,8 @@ def main():
             (LOCAL / ("STOP-" + a.device)).unlink(missing_ok=True)
             save(INFO, dump(dict(device=a.device, workers=a.workers, batches=a.blocks,
                                  pid=os.getpid(), workspace=a.workspace, currentOnly=a.current_only,
-                                 deadline=a.deadline, errorsFirst=a.errors_first, stopOnRefresh=a.stop_on_refresh)))
+                                 deadline=a.deadline, errorsFirst=a.errors_first, stopOnRefresh=a.stop_on_refresh,
+                                 follow=a.follow)))
         return schedule(service, a, exe)
 
 

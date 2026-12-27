@@ -1,0 +1,448 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AI4S 论文块上传",
+    "version": "2.4.0",
+    "description": "Mac 文件夹导入和预制 JSONL 投递。仅通过项目 SSH 通道访问。"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:{port}",
+      "description": "示例本机端口，须先建立受限 SSH 转发",
+      "variables": {
+        "port": {
+          "default": "28080"
+        }
+      }
+    }
+  ],
+  "paths": {
+    "/v1/ingest/{workspace}/blocks": {
+      "post": {
+        "operationId": "appendBlock",
+        "summary": "创建工作区或追加一个不可变论文块",
+        "security": [
+          {
+            "uploadToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "workspace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "description": "管理员授权的工作区名，例如 2017。"
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            },
+            "description": "同一上传者和工作区内保持稳定的上传编号。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 JSONL，共 1 至 300 行，每行符合 Paper。需要 Content-Length。正文上限 4 MiB，缺少末尾换行会补一个 LF。",
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string"
+              },
+              "example": "{\"id\":\"demo-001\",\"title\":\"Sample A\",\"article_type\":\"unknown\",\"abstract\":\"A synthetic record for integration testing.\",\"keywords\":[]}\n{\"id\":\"demo-002\",\"title\":\"Sample B\",\"article_type\":null,\"abstract\":\"A second synthetic record for integration testing.\",\"keywords\":[\"example\"]}\n"
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已确认入队或重放原回执",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要上传令牌"
+          },
+          "403": {
+            "description": "上传者或工作区没有授权"
+          },
+          "409": {
+            "description": "上传编号、内容、工作区状态或版本冲突"
+          },
+          "413": {
+            "description": "文件过大或没有有效的 Content-Length"
+          },
+          "415": {
+            "description": "需使用 application/x-ndjson"
+          },
+          "422": {
+            "description": "记录或请求不符合约定"
+          },
+          "429": {
+            "description": "稍后用相同文件及编号重试"
+          },
+          "503": {
+            "description": "服务暂不可用或未启用上传"
+          }
+        }
+      }
+    },
+    "/v1/ingest/{workspace}/append": {
+      "post": {
+        "operationId": "appendDevicePapers",
+        "summary": "已授权 Mac 核对 ID 后整块追加",
+        "security": [
+          {
+            "uploadToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "workspace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "description": "管理员授权的工作区名，例如 2017。"
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            },
+            "description": "同一上传者和工作区内保持稳定的上传编号。"
+          },
+          {
+            "name": "manual",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "只有用户手动确认后才允许为真。自动请求必须为 300 篇。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 JSONL，总长度不超过 4 MiB。自动整块 300 行。手动时可提交 1 至 300 行。每行五字段，块内 ID 唯一。",
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已确认入队或重放原回执",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要上传令牌"
+          },
+          "403": {
+            "description": "上传者或工作区没有授权"
+          },
+          "409": {
+            "description": "普通冲突为文本。若 detail.code 为 known_ids，整块未写入，positions 为已存在 ID 的 1 起始位置。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "detail"
+                  ],
+                  "properties": {
+                    "detail": {
+                      "oneOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "code",
+                            "workspace",
+                            "upload_id",
+                            "sha256",
+                            "positions"
+                          ],
+                          "properties": {
+                            "workspace": {
+                              "type": "string"
+                            },
+                            "sha256": {
+                              "type": "string",
+                              "pattern": "^[a-f0-9]{64}$"
+                            },
+                            "positions": {
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 300
+                              },
+                              "uniqueItems": true
+                            },
+                            "code": {
+                              "const": "known_ids"
+                            },
+                            "upload_id": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "文件过大或没有有效的 Content-Length"
+          },
+          "415": {
+            "description": "需使用 application/x-ndjson"
+          },
+          "422": {
+            "description": "记录或请求不符合约定"
+          },
+          "429": {
+            "description": "稍后用相同文件及编号重试"
+          },
+          "503": {
+            "description": "服务暂不可用或未启用上传"
+          }
+        }
+      }
+    },
+    "/v1/ingest/{workspace}/known": {
+      "post": {
+        "operationId": "checkWorkspaceIds",
+        "summary": "核验 Mac 设备权限，查询尾块已有 ID 的位置",
+        "security": [
+          {
+            "uploadToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "workspace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "description": "管理员授权的工作区名，例如 2017。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "空数组只检查权限。输入仅含 ID，不上传论文内容。",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "maxItems": 299,
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "401": {
+            "description": "需要上传令牌"
+          },
+          "403": {
+            "description": "上传者或工作区没有授权"
+          },
+          "413": {
+            "description": "文件过大或没有有效的 Content-Length"
+          },
+          "422": {
+            "description": "记录或请求不符合约定"
+          },
+          "429": {
+            "description": "稍后用相同文件及编号重试"
+          },
+          "503": {
+            "description": "服务暂不可用或未启用上传"
+          },
+          "200": {
+            "description": "已存在 ID 的位置按输入顺序排列，从 1 开始。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "workspace",
+                    "sha256",
+                    "positions"
+                  ],
+                  "properties": {
+                    "workspace": {
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$"
+                    },
+                    "positions": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 300
+                      },
+                      "uniqueItems": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "工作区未开放"
+          },
+          "415": {
+            "description": "需使用 application/json"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "uploadToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "传入原标注设备的工作区令牌或独立的仅上传令牌。可自动接入新区的标注设备可以创建共享区，限定设备只能追加获准的区。只通过验证主机公钥的 SSH 隧道传递。"
+      }
+    },
+    "schemas": {
+      "Paper": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "title",
+          "article_type",
+          "abstract",
+          "keywords"
+        ],
+        "properties": {
+          "id": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "\\S"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "article_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "abstract": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "keywords": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Receipt": {
+        "type": "object",
+        "required": [
+          "workspace",
+          "upload_id",
+          "batch",
+          "count",
+          "sha256",
+          "created_workspace"
+        ],
+        "properties": {
+          "workspace": {
+            "type": "string"
+          },
+          "upload_id": {
+            "type": "string"
+          },
+          "batch": {
+            "type": "string",
+            "pattern": "^[0-9]{3,10}$"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 300
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "created_workspace": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

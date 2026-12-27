@@ -122,6 +122,7 @@ def test(wd,archive):
         assert (res/"updater.py").read_bytes()==(ROOT/"desktop/updater.py").read_bytes()
         actual={f.relative_to(res/"client").as_posix() for f in (res/"client").rglob("*") if f.is_file()}
         wanted={"config.json"} | {"scripts/"+x+".py" for x in build.SCRIPTS} | {"rules/"+x for x in build.RULES}
+        wanted |= {"uploader/"+x+".py" for x in build.UPLOADER}
         assert actual==wanted
         for path in actual:
             assert (res/"client"/path).read_bytes()==(ROOT/path).read_bytes(),path

@@ -1,0 +1,5 @@
+# Optional overlay for the upload endpoint. See 交接与切换.md.
+services:
+  api:
+    volumes:
+      - ./secrets/ingest:/run/secrets/ingest:ro

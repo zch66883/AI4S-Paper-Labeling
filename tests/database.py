@@ -36,7 +36,7 @@ def binaries():
 
 
 @contextmanager
-def cluster(*, automatic_access=True):
+def cluster(*, automatic_access=True, ingest=True):
     with TemporaryDirectory(prefix="ai4s-pg-", dir="/tmp") as td:
         base = Path(td)
         bin_dir = binaries()
@@ -56,6 +56,9 @@ def cluster(*, automatic_access=True):
                 db.execute((ROOT / "server/schema.sql").read_text())
                 if automatic_access:
                     db.execute((ROOT / "server/automatic_access.sql").read_text())
+                    if ingest:
+                        db.execute((ROOT / "server/ingest.sql").read_text())
+                        db.execute("ALTER ROLE ai4s_ingest LOGIN")
                 db.commit()
                 yield td, db
         finally:
@@ -93,9 +96,12 @@ class Replies:
 
 
 @contextmanager
-def local_api(socketdir):
+def local_api(socketdir, *, uploads=False):
     # Redirect only database connection setup. The endpoint code and SQL stay unchanged.
     read_text = Path.read_text
+    is_file = Path.is_file
+    def present(p):
+        return uploads if p == Path("/run/secrets/ingest") else is_file(p)
     pool = psycopg_pool.ConnectionPool
     def read(p, *args, **kwargs):
         if p.parent == Path("/run/secrets"):
@@ -106,7 +112,8 @@ def local_api(socketdir):
             assert kwargs["kwargs"]["host"] == "db"
             kwargs["kwargs"]["host"] = socketdir
             super().__init__(*args, **kwargs)
-    with patch.object(Path, "read_text", read), patch.object(psycopg_pool, "ConnectionPool", LocalPool):
+    with patch.object(Path, "read_text", read), patch.object(Path, "is_file", present), \
+            patch.object(psycopg_pool, "ConnectionPool", LocalPool):
         api = importlib.import_module("api")
     proxy = Replies(api.app)
     with socket.socket(socket.AF_INET) as s:
@@ -146,6 +153,11 @@ class Client:
                 src = src.replace("PORT = 18080", f"PORT = {port}")
             (self.root / "scripts" / (script + ".py")).write_text(src)
         shutil.copytree(ROOT / "rules", self.root / "rules")
+        shutil.copyfile(ROOT/"scripts/import_papers.py", self.root/"scripts/import_papers.py")
+        shutil.copyfile(ROOT/"tests/demo_import.py", self.root/"scripts/demo_import.py")
+        (self.root/"uploader").mkdir()
+        for name in ("push.py", "relay.py", "inbox.py"):
+            shutil.copyfile(ROOT/"uploader"/name, self.root/"uploader"/name)
         shutil.copyfile(ROOT / "config.json", self.root / "config.json")
         original = ast.parse((ROOT / "tests/offline.py").read_text())
         mock = next(ast.literal_eval(x.value) for x in original.body if

@@ -17,6 +17,16 @@ __pycache__/
 /monitor/
 database.json
 *.device.json
+*.upload.json
+upload_ed25519*
+/uploader/*.jsonl
+!/uploader/example.jsonl
+/uploader/*.json
+!/uploader/example.json
+!/uploader/openapi.json
+*.sqlite3*
+papers.json
+papers.jsonl
 secrets/
 database/
 backups/

@@ -15,13 +15,15 @@ BIN = 'PaperLabeler'
 VERSION = json.loads((DESKTOP / 'version.json').read_bytes())
 
 
-SCRIPTS = ("common", "tunnel", "dbclient", "portal", "monitor", "validate", "run", "worker", "claim", "resilience", "quota")
+SCRIPTS = ("common", "tunnel", "dbclient", "portal", "monitor", "validate", "run", "worker", "claim", "resilience", "quota", "import_papers")
+UPLOADER = ("push", "relay", "inbox")
 RULES = (json.loads((ROOT / "config.json").read_bytes())["rules"], "标注提示词.md", "补标提示词.md")
 
 
 def stage_client(assets):
     # Only include named, public runtime files. No working directory or device settings.
     paths = ["config.json", *("scripts/" + name + ".py" for name in SCRIPTS),
+             *("uploader/" + name + ".py" for name in UPLOADER),
              *("rules/" + name for name in RULES)]
     for path in paths:
         target = assets / "client" / path

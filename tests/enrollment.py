@@ -23,7 +23,7 @@ def free_port():
 
 
 @contextmanager
-def sshd(root, port, api_port, keyfile):
+def sshd(root, port, api_port, keyfile, *, read_files=False):
     exe = shutil.which("sshd") or "/usr/sbin/sshd"
     key = root / "test_host"
     cfg = root / "test_sshd_config"
@@ -38,9 +38,11 @@ AllowUsers {user}
 AuthenticationMethods publickey
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-AllowTcpForwarding local
+AllowTcpForwarding {"no" if read_files else "local"}
 AllowStreamLocalForwarding no
-MaxSessions 0
+MaxSessions {1 if read_files else 0}
+{"Subsystem sftp internal-sftp -R" if read_files else ""}
+{"ForceCommand internal-sftp -R" if read_files else ""}
 PermitOpen 127.0.0.1:{api_port}
 UsePAM no
 LogLevel ERROR

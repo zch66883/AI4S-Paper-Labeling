@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/"scripts"),str(ROOT/"desktop")]
-from build import SCRIPTS, RULES, stage_client
+from build import SCRIPTS, RULES, UPLOADER, stage_client
 from common import dump
 import run
 
@@ -52,16 +52,24 @@ def test_resources(root):
     stage_client(root)
     files = {f.relative_to(root/"client").as_posix() for f in (root/"client").rglob("*") if f.is_file()}
     expected = {"config.json"} | {"scripts/"+s+".py" for s in SCRIPTS} | {"rules/"+s for s in RULES}
+    expected |= {"uploader/"+s+".py" for s in UPLOADER}
     assert files == expected
     for rel in files:
         src = (root/"client"/rel).read_bytes()
         assert src == (ROOT/rel).read_bytes()
         if rel.endswith(".py"):
             tree = ast.parse(src)
+            # The standalone importer's module name is also a Git verb.
+            # Only exempt the literal in its own sys.modules registration.
+            module_names = {id(node.slice) for node in ast.walk(tree)
+                            if rel == "uploader/push.py" and isinstance(node, ast.Subscript)
+                            and isinstance(node.ctx, ast.Store) and ast.unparse(node.value)=="sys.modules"}
             for node in ast.walk(tree):
                 if isinstance(node,ast.ImportFrom):
                     assert node.module not in ("sync","cache")
                 if isinstance(node,ast.Constant):
+                    if id(node) in module_names and node.value == "push":
+                        continue
                     assert node.value not in ("git", "git-lfs", "push", "gc", "fetch", "origin/main")
     assert json.loads((root/"client/config.json").read_bytes())["batch_size"] == 500
     print("PASS  安装包仅含声明的运行文件，调度、看板、领取、结算均无 Git 路径")

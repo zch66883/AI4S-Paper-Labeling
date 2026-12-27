@@ -1,0 +1,7 @@
+[
+  {"id":"sample-01","title":"模拟论文一","abstract":"这是仅用于测试的模拟摘要。","article_type":"unknown","keywords":["演示"],"extra":"不进入工作区"},
+  {"id":"sample-02","title":"模拟论文二","abstract":"这是另一段模拟摘要。","article_type":null,"keywords":[]},
+  {"id":"sample-03","title":"模拟广告","abstract":"广告示例。","article_type":"Advertisement"},
+  {"id":"sample-04","title":"无摘要","abstract":"  ","article_type":"Article"},
+  {"id":"sample-01","title":"重复记录","abstract":"同一个 ID。","article_type":"unknown"}
+]

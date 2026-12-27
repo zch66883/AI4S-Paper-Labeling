@@ -11,6 +11,7 @@ private struct Scheduler: Decodable {
     let currentOnly: Bool?
     let errorsFirst: Bool?
     let stopOnRefresh: Bool?
+    let follow: Bool?
     let deadline: TimeInterval?
     let workspace: String
 }
@@ -36,7 +37,8 @@ private func projectRoot() -> URL? {
           let home = try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                  appropriateFor: nil, create: true) else { return nil }
     let client = resources.appendingPathComponent("client")
-    guard ["scripts/worker.py", "scripts/portal.py", "scripts/dbclient.py", "config.json"].allSatisfy({
+    guard ["scripts/worker.py", "scripts/portal.py", "scripts/dbclient.py", "config.json",
+           "scripts/import_papers.py", "uploader/relay.py", "uploader/push.py", "uploader/inbox.py"].allSatisfy({
         fm.fileExists(atPath: client.appendingPathComponent($0).path)
     }) else { return nil }
     let root = home.appendingPathComponent("AI4S-Paper-Labeling")
@@ -85,13 +87,14 @@ private enum ClaimMode: String, CaseIterable {
 private enum Phase: String, CaseIterable {
     case ready = "就绪", running = "运行中", waiting = "等待重连", finishing = "收尾中", stopped = "已停止"
     case cooldown = "暂停领取", probe = "试领中", delivering = "核对结果", revisit = "等待交回"
+    case listening = "等待新数据"
     case done = "已结束", quota = "额度用尽", error = "运行异常", missing = "未连接"
 
     var tone: Signal {
         switch self {
         case .ready: return .white
         case .running, .done: return .green
-        case .waiting, .cooldown, .probe, .finishing, .revisit, .delivering: return .yellow
+        case .waiting, .cooldown, .probe, .finishing, .revisit, .delivering, .listening: return .yellow
         case .quota, .error: return .red
         case .missing, .stopped: return .gray
         }
@@ -108,6 +111,7 @@ private enum Phase: String, CaseIterable {
         case .probe: return "arrow.clockwise.circle.fill"
         case .delivering: return "arrow.up.circle.fill"
         case .revisit: return "clock.fill"
+        case .listening: return "tray.and.arrow.down.fill"
         case .done: return "checkmark.circle.fill"
         case .quota: return "exclamationmark.octagon.fill"
         case .error: return "exclamationmark.triangle.fill"
@@ -117,7 +121,7 @@ private enum Phase: String, CaseIterable {
 }
 
 private enum Brand {
-    static let size = NSSize(width: 528, height: 600)
+    static let size = NSSize(width: 604, height: 600)
     static func adaptive(_ light: Int, _ dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let value = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
@@ -211,8 +215,13 @@ private struct Installed: Decodable { let restart: Bool }
 private struct DeviceKey: Decodable { let key: String }
 private struct Imported: Decodable { let imported: [String] }
 
+#if LOCAL_DEMO
+private let appVersion = "2.4.0 · 本地演示"
+private let boardURL = URL(string: "http://127.0.0.1:\(Int(ProcessInfo.processInfo.environment["AI4S_DEMO_PORT"]!)!)/")!
+#else
 private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
 private let boardURL = URL(string: "http://127.0.0.1:18080/")!
+#endif
 
 private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: UpdatePlan? = nil) -> (T?, String?) {
     guard let helper = Bundle.main.url(forResource: "updater", withExtension: "py") else {
@@ -224,6 +233,74 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     return (try? JSONDecoder().decode(type, from:data), error)
 }
 
+private struct WaitingPapers: Decodable {
+    let pending, manual: Int
+    let unconfirmed: Bool
+    let ticket: String
+    let folder: String?
+}
+private struct ImportCounts: Decodable {
+    var files, total, added, duplicate, no_abstract, excluded, invalid, known, sent, blocks, pending: Int?
+    var created, stopped: Bool?
+    var last, issue: String?
+}
+private struct InboxFiles: Decodable {
+    let files: [String]
+    let archive, warning: String
+}
+private struct ImportReply: Decodable {
+    let scope: String
+    let queues: [String:WaitingPapers]
+    let stats: ImportCounts?
+    let error: String?
+    let visible: InboxFiles?
+}
+private struct FolderImport {
+    var scope = ""
+    var workspace = ""
+    var path = ""
+    var interval = 5
+    var watching = false
+    var busy = false
+    var stopping = false
+    var askManual = false
+    var session = ""
+    var next = Date.distantFuture
+    var checked: Date?
+    var counts: ImportCounts?
+    var queues: [String:WaitingPapers] = [:]
+    var issue = ""
+    var warning = ""
+    var notice = ""
+    var ws: String { workspace.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var waiting: WaitingPapers? { queues[ws] }
+    var pending: Int { waiting?.pending ?? 0 }
+    var manual: Int { waiting?.manual ?? 0 }
+    var locked: Bool { watching || busy }
+    var ready: Bool { !scope.isEmpty && !ws.isEmpty && !path.isEmpty && !busy }
+    var hint: String {
+        if stopping { return "正在停止，核对已发请求并保存剩余论文…" }
+        if !issue.isEmpty { return issue }
+        if busy { return notice }
+        if !warning.isEmpty { return warning }
+        if waiting?.unconfirmed == true {
+            return manual > 0 ? "上次尾块尚未确认，请再点一次手动上传核对回执。" : "回执尚未确认，下次检查会先核对原块。"
+        }
+        if manual > 0 && pending >= 300 { return "下一块超过 4 MiB，请手动确认较小的分块。" }
+        if !notice.isEmpty { return notice }
+        if pending > 0 { return "上次留下 \(pending) 篇，下一份文件会接着凑满 300 篇。" }
+        return "每次检查会自动筛选、去重，满 300 篇就上传一块。"
+    }
+    var buttonLabel: String {
+        if !issue.isEmpty { return "导入异常" }
+        if stopping { return "正在停止" }
+        if busy { return "检查中" }
+        if watching { return "监控中" }
+        if pending > 0 { return "待上传 \(pending)" }
+        return "论文导入"
+    }
+}
+
 @MainActor private final class Controller: ObservableObject {
     let folder: URL
     let defaults: UserDefaults
@@ -232,6 +309,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var mode: ClaimMode
     @Published var errorsFirst = false
     @Published var stopOnRefresh = false
+    @Published var follow = false
     @Published var deadline: Date
     @Published var phase: Phase = .missing
     @Published var message = ""
@@ -249,6 +327,8 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     @Published var recoveryNote = ""
     @Published var archivedCount = 0
     @Published var showSetup = false
+    @Published var showImport = false
+    @Published var inbox = FolderImport()
     @Published var configuring = false
     @Published var setupMessage = ""
     @Published var setupFailed = false
@@ -272,7 +352,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         mode == .timed && phase == .done && completedDeadline == TimeInterval(cutoff)
     }
     var frozen: Bool { busy || active || installing || configuring }
-    var idleForUpdate: Bool { !frozen && !fetching && !checking && !showSetup && updateDialog == nil }
+    var idleForUpdate: Bool { !frozen && !fetching && !checking && !showSetup && !showImport && !inbox.locked && updateDialog == nil }
     var current: Workspace? { workspaces.first { $0.name == selected } }
     var connected: Bool { current?.device != nil && connectionError.isEmpty && !(active && phase == .waiting) }
     var canStart: Bool { !frozen && !fetching && connected && validation == nil }
@@ -284,6 +364,14 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         "勾选后点「开始标注」，\(prioritySummary)。仅本次生效，未勾选时跳过异常块。"
     }
     let refreshHelp = "每次新领取前只读取 ChatGPT 周剩余额度。首次记录，之后比上次领取时多就停领，已领任务继续完成。仅本次生效。"
+    var followHelp: String {
+        switch mode {
+        case .current: return "空闲时只等当前工作区的新块，直到手动停止。"
+        case .timed: return "等待所有已授权工作区的新块，包括新开放的工作区。到点停领。"
+        case .continuous: return "等待所有已授权工作区的新块，包括新开放的工作区。"
+        case .fixed: return "指定块数时，当前范围没有可领取任务就结束。"
+        }
+    }
     var scopeDescription: String {
         switch mode {
         case .continuous: return "自动跨工作区领取"
@@ -336,7 +424,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     }
 
     func deviceAction(_ action: String, path: String? = nil) {
-        guard !busy && !active && !installing && !configuring else { return }
+        guard !busy && !active && !installing && !configuring && !inbox.locked else { return }
         configuring = true
         copiedKey = false
         setupFailed = false
@@ -432,7 +520,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     func installUpdate(_ plan: UpdatePlan, background: Bool = false) {
         refresh()
         if background && (!automatic || !idleForUpdate) { return }
-        guard !frozen && !checking && !fetching else {
+        guard !frozen && !checking && !fetching && !showImport && !inbox.locked else {
             if !background { updateDialog = UpdateDialog(title:"暂时不能安装", text:"请在本机任务和连接检查结束后重试。") }
             return
         }
@@ -506,16 +594,20 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
     }
 
     func tick() {
+        tickImport()
+        let wasListening = phase == .listening
         refresh()
         if automatic, let plan = pendingUpdate, idleForUpdate {
             installUpdate(plan, background:true)
             return
         }
-        if automatic && pendingUpdate == nil && nextCheck <= Date() && !showSetup && updateDialog == nil {
+        if automatic && pendingUpdate == nil && nextCheck <= Date() && !showSetup && !showImport && updateDialog == nil {
             checkUpdates(background:true)
         }
         let interval: TimeInterval = phase == .waiting ? 8 : (active ? 20 : 60)
-        if Date().timeIntervalSince(lastQuery) >= interval && !busy { discover() }
+        if (!wasListening && phase == .listening) || Date().timeIntervalSince(lastQuery) >= interval {
+            discover()
+        }
     }
 
     func remember() {
@@ -588,6 +680,8 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         let hint: String
         if stopOnRefresh {
             hint = "每次领取前比较周剩余额度，增加时停领并完成已领任务。"
+        } else if follow && mode != .fixed {
+            hint = followHelp
         } else if errorsFirst {
             if mode == .fixed, let n = number(batches) {
                 hint = "每区先处理异常块，再领普通块和回队块，合计最多 \(n) 块。"
@@ -634,7 +728,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         guard !busy else { return }
         let local = folder.appendingPathComponent(".local")
         guard let info: Scheduler = read(local.appendingPathComponent("scheduler.json")) else {
-            if active { errorsFirst = false; stopOnRefresh = false }
+            if active { errorsFirst = false; stopOnRefresh = false; follow = false }
             active = false
             incompleteRun = false
             message = ""
@@ -657,6 +751,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             if !wasActive {
                 errorsFirst = info.errorsFirst ?? false
                 stopOnRefresh = info.stopOnRefresh ?? false
+                follow = info.follow ?? false
                 workers = String(info.workers)
                 if let end = info.deadline {
                     deadline = Date(timeIntervalSince1970:end)
@@ -698,6 +793,10 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
             } else if state?.phase == "delivering" {
                 phase = .delivering
                 message = "正在核对和补交上次已完成的结果。"
+            } else if let s = state, s.phase == "listening" {
+                phase = .listening
+                let scope = mode == .current ? "只检查 \(actual) 的新块" : "检查各授权区的新块和新工作区"
+                message = "完成 \(s.completed) 块，每 20 秒" + scope + "。"
             } else if state?.phase == "revisit" {
                 phase = .revisit
                 message = "\(actual) 仍有在途块，交回后在本区自动接续。"
@@ -751,6 +850,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
         if wasActive && !running {
             errorsFirst = false
             stopOnRefresh = false
+            follow = false
             discover()
         }
     }
@@ -761,6 +861,7 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                     "--owner-pid", String(ProcessInfo.processInfo.processIdentifier)]
         if errorsFirst { args.append("--errors-first") }
         if stopOnRefresh { args.append("--stop-on-refresh") }
+        if follow && mode != .fixed { args.append("--follow") }
         if mode == .current { args.append("--current-only") }
         if mode == .timed { args += ["--deadline", String(cutoff)] }
         if mode == .fixed, let n = number(batches) { args += ["--blocks", String(n)] }
@@ -782,11 +883,215 @@ private func updateHelper<T: Decodable>(_ type: T.Type, in root: URL, plan: Upda
                 if start && error == nil && !self.active {
                     self.errorsFirst = false
                     self.stopOnRefresh = false
+                    self.follow = false
                 }
                 if error != nil || (start && !self.active) { self.discover() }
             }
         }
     }
+}
+
+@MainActor private extension Controller {
+    func openImport() {
+        guard !installing && !configuring else { return }
+        showImport = true
+        if !inbox.locked { runImport("status") }
+    }
+
+    func selectInbox() {
+        guard !inbox.locked else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.title = "选择论文文件夹"
+        panel.prompt = "选择"
+        panel.message = "请使用只存放同一工作区论文的专用文件夹。处理后，原件会移到废纸篓。"
+        if panel.runModal() == .OK, let location = panel.url {
+            inbox.path = location.resolvingSymlinksInPath().path
+            inbox.notice = ""
+            inbox.warning = ""
+            if !inbox.scope.isEmpty { inbox.issue = "" }
+        }
+    }
+
+    #if LOCAL_DEMO
+    func dropDemoPapers() {
+        let id = UUID().uuidString
+        let rows = (1...100).map { n in
+            ["id":id + "-" + String(n), "title":"模拟论文 \(n)", "abstract":"演示用模拟摘要", "article_type":"unknown"]
+        }
+        let target = folder.appendingPathComponent("模拟收件箱/papers-" + id + ".json")
+        do {
+            try JSONSerialization.data(withJSONObject:rows).write(to:target,options:.atomic)
+            inbox.notice = "已放入 100 篇模拟论文，等待下一次检查。"
+        } catch { inbox.issue = "模拟文件写入失败。" }
+    }
+    #endif
+
+    func beginImport(watch: Bool) {
+        guard inbox.ready && !configuring && !installing else { return }
+        let name = inbox.ws
+        inbox.workspace = name
+        let k = "folderImport." + inbox.scope
+        defaults.set(inbox.path, forKey:k + ".path")
+        defaults.set(name, forKey:k + ".workspace")
+        defaults.set(inbox.interval, forKey:k + ".minutes")
+        if watch { inbox.watching = true }
+        runImport("scan")
+    }
+
+    func stopImport() {
+        inbox.watching = false
+        inbox.next = .distantFuture
+        if inbox.busy && !inbox.session.isEmpty {
+            inbox.stopping = true
+            let path = local.appendingPathComponent("import-" + inbox.session + ".stop")
+            do { try Data().write(to: path, options:.atomic) }
+            catch { inbox.issue = "停止标记写入失败。请检查本机空间，当前检查结束后不会再启动。" }
+        } else {
+            inbox.notice = "已停止监控，剩余论文留在文件夹中。"
+        }
+    }
+
+    func tickImport(at now: Date = Date()) {
+        if inbox.busy && !inbox.session.isEmpty && !inbox.stopping {
+            let url = local.appendingPathComponent("import-" + inbox.session + ".json")
+            if let progress: ImportCounts = read(url) {
+                inbox.counts = progress
+                if let sent = progress.sent {
+                    inbox.notice = "正在上传整块，已确认 \(sent) 篇，剩余 \(progress.pending ?? 0) 篇。"
+                } else {
+                    inbox.notice = "正在筛选论文，已读取 \(progress.total ?? 0) 篇。"
+                }
+            }
+        }
+        if inbox.watching && !inbox.busy && !inbox.askManual && !installing && !configuring && now >= inbox.next {
+            runImport("scan")
+        }
+    }
+
+    func runImport(_ action: String) {
+        guard !inbox.busy && !configuring && !installing else { return }
+        #if TEST_CONTROLLER || LOCAL_DEMO
+        let script = "scripts/demo_import.py"
+        #else
+        let script = "scripts/import_papers.py"
+        #endif
+        var command = [script, action]
+        let ws = inbox.ws
+        let root = folder
+        let path = inbox.waiting?.folder ?? inbox.path
+        let session = action == "status" ? "" : UUID().uuidString.lowercased().replacingOccurrences(of:"-",with:"")
+        if action != "status" {
+            guard !inbox.scope.isEmpty && !ws.isEmpty else { return }
+            command += ["--workspace",ws,"--session",session,"--scope",inbox.scope]
+            if action == "scan" {
+                guard !inbox.path.isEmpty else { return }
+                command += ["--folder",inbox.path]
+            } else if action == "flush" {
+                guard let item = inbox.waiting, item.manual > 0 else { return }
+                command += ["--ticket",item.ticket]
+            }
+            inbox.notice = action == "flush" ? "正在核对尾块并上传…" : "正在检查文件夹…"
+            inbox.counts = nil
+            inbox.warning = ""
+        }
+        let args = command
+        inbox.session = session
+        inbox.busy = true
+        inbox.issue = ""
+        DispatchQueue.global(qos:.utility).async {
+            let (data, error) = callScript(in:root, args:args)
+            let reply = try? JSONDecoder().decode(ImportReply.self, from:data)
+            let fileWarning = fileCleanup(reply?.visible, expectedFolder:path, failed:reply?.error != nil)
+            DispatchQueue.main.async {
+                let stopping = self.inbox.stopping
+                self.inbox.stopping = false
+                self.inbox.busy = false
+                self.inbox.session = ""
+                if !session.isEmpty {
+                    try? FileManager.default.removeItem(at:self.local.appendingPathComponent("import-" + session + ".stop"))
+                }
+                guard let item = reply, error == nil else {
+                    self.inbox.issue = error ?? "无法确认本次导入，请检查目录后重试。"
+                    self.inbox.watching = false
+                    return
+                }
+                if item.scope != self.inbox.scope {
+                    self.inbox = FolderImport()
+                    self.inbox.scope = item.scope
+                    let k = "folderImport." + item.scope
+                    self.inbox.workspace = self.defaults.string(forKey:k + ".workspace") ?? self.selected
+                    self.inbox.path = self.defaults.string(forKey:k + ".path") ?? ""
+                    let saved = self.defaults.integer(forKey:k + ".minutes")
+                    self.inbox.interval = [1,5,10,15,30,60].contains(saved) ? saved : 5
+                    #if LOCAL_DEMO
+                    self.inbox.path = self.folder.appendingPathComponent("模拟收件箱").path
+                    #endif
+                }
+                self.inbox.queues = item.queues
+                if let directory = self.inbox.waiting?.folder, self.inbox.path.isEmpty {
+                    self.inbox.path = directory
+                }
+                guard action != "status" else { return }
+                self.inbox.checked = Date()
+                self.inbox.counts = item.stats
+                self.inbox.warning = fileWarning
+                if let failure = item.error {
+                    self.inbox.issue = failure
+                    if !failure.hasPrefix("HTTP 429") && !failure.hasPrefix("HTTP 5")
+                            && !failure.contains("未取得回执") && !failure.contains("SSH 连接") {
+                        self.inbox.watching = false
+                    }
+                }
+                if let info = item.stats {
+                    if info.stopped == true || stopping {
+                        self.inbox.notice = "已停止监控，剩余论文已保留。"
+                    } else if (info.invalid ?? 0) > 0 {
+                        self.inbox.warning = "已保留 \(info.invalid ?? 0) 份未处理文件。" + (info.issue ?? "")
+                    } else if (info.sent ?? 0) > 0 {
+                        let origin = info.created == true ? "已创建 \(ws) 工作区" : "\(ws) 已追加 \(info.blocks ?? 0) 块"
+                        self.inbox.notice = origin + "，共确认 \(info.sent ?? 0) 篇。"
+                    } else if self.inbox.pending > 0 {
+                        self.inbox.notice = "剩余 \(self.inbox.pending) 篇已保存在文件夹，可继续等新文件。"
+                    } else {
+                        self.inbox.notice = (info.known ?? 0) > 0 ? "这些论文已在工作区，无需重复上传。" : "检查完成，暂无新论文。"
+                    }
+                    if (info.sent ?? 0) > 0 { self.discover() }
+                }
+                if self.inbox.watching {
+                    self.inbox.next = Date().addingTimeInterval(TimeInterval(self.inbox.interval * 60))
+                }
+            }
+        }
+    }
+}
+
+private func fileCleanup(_ info: InboxFiles?, expectedFolder: String, failed:Bool=false,
+                         trash:((URL) throws -> Void)?=nil) -> String {
+    guard let info else { return "" }
+    #if LOCAL_DEMO || TEST_CONTROLLER || DEBUG
+    if trash == nil { return info.warning }
+    #endif
+    if !info.archive.isEmpty {
+        let src = URL(fileURLWithPath:info.archive)
+        let expected = URL(fileURLWithPath:expectedFolder).resolvingSymlinksInPath().standardizedFileURL
+        let values = try? src.resourceValues(forKeys:[.isSymbolicLinkKey, .isDirectoryKey])
+        guard values?.isSymbolicLink == false && values?.isDirectory == true,
+              src.deletingLastPathComponent().resolvingSymlinksInPath().path == expected.path,
+              src.lastPathComponent.range(of:#"^\.ai4s-processed-[0-9a-f]{32}$"#,options:.regularExpression) != nil
+        else { return "原件位置有变化，未移到废纸篓。" }
+        if failed { return "导入异常，原件保留在 " + src.lastPathComponent }
+        do {
+            if let trash { try trash(src) }
+            else { try FileManager.default.trashItem(at:src, resultingItemURL:nil) }
+        } catch {
+            return "剩余数据已保存。废纸篓不可用，原件保留在 " + src.lastPathComponent
+        }
+    }
+    return info.warning
 }
 
 private func callScript(in root: URL, args: [String]) -> (Data, String?) {
@@ -800,7 +1105,7 @@ private func callScript(in root: URL, args: [String]) -> (Data, String?) {
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
     proc.currentDirectoryURL = root
     if let path = args.first, path.hasPrefix("scripts/") {
-        #if TEST_CONTROLLER
+        #if TEST_CONTROLLER || LOCAL_DEMO
         let script = root.appendingPathComponent(path)
         #else
         guard let script = Bundle.main.resourceURL?.appendingPathComponent("client").appendingPathComponent(path),
@@ -1022,7 +1327,7 @@ private struct ConnectionSheet: View {
             Button(action: perform) {
                 Text(action).frame(width: 96).utilityButton()
             }.fixedSize().buttonStyle(.plain).foregroundStyle(Brand.accent)
-                .disabled(model.frozen || model.fetching)
+                .disabled(model.frozen || model.fetching || model.inbox.locked)
         }.padding(.horizontal, 18).frame(height: 76)
     }
 
@@ -1070,8 +1375,198 @@ private struct ConnectionSheet: View {
     }
 }
 
+private struct ImportSheet: View {
+    @ObservedObject var model: Controller
+    private var state: FolderImport { model.inbox }
+    private func clock(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier:"zh_CN")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from:date)
+    }
+
+    private var heading: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "folder.fill").font(.system(size:19)).foregroundStyle(Brand.accent)
+            Text("论文导入").font(.system(size:19, weight:.semibold))
+            if state.watching {
+                Label("监控中", systemImage:"checkmark.circle.fill").font(.system(size:12,weight:.medium))
+                    .foregroundStyle(Signal.green.ink)
+            }
+            Spacer()
+            Button("完成") { model.showImport = false }
+                .buttonStyle(.link).keyboardShortcut(.cancelAction)
+        }
+    }
+
+    private var options: some View {
+        VStack(alignment:.leading, spacing:13) {
+            HStack(spacing:9) {
+                Text("目标工作区").fontWeight(.medium)
+                TextField("输入年份或名称", text:$model.inbox.workspace).textFieldStyle(.roundedBorder)
+                    .frame(maxWidth:148)
+                Menu {
+                    ForEach(Set(model.workspaces.map(\.name)).union(state.queues.keys).sorted(by:>),id:\.self) { name in
+                        Button(name + (state.queues[name].map { " · 本机待传 \($0.pending) 篇" } ?? "")) {
+                            model.inbox.workspace = name
+                            if let path = model.inbox.queues[name]?.folder { model.inbox.path = path }
+                        }
+                    }
+                } label: {
+                    Image(systemName:"chevron.down.circle").foregroundStyle(Brand.accent)
+                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("选择已有或本机待传的工作区")
+                Spacer(minLength: 4)
+                Text("每").foregroundStyle(Brand.muted)
+                Picker("检查间隔", selection: $model.inbox.interval) {
+                    ForEach([1,5,10,15,30,60], id:\.self) { n in Text("\(n) 分钟").tag(n) }
+                }.labelsHidden().frame(width:89)
+                Text("检查").foregroundStyle(Brand.muted)
+            }
+            Brand.line.frame(height:1)
+            HStack(spacing:11) {
+                Image(systemName:"folder").font(.system(size:17)).foregroundStyle(Brand.accent)
+                VStack(alignment:.leading,spacing:4) {
+                    Text(state.path.isEmpty ? "请选择专用论文文件夹" : URL(fileURLWithPath:state.path).lastPathComponent)
+                        .font(.system(size:14,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                    Text(state.path.isEmpty ? "每个文件夹对应一个工作区" : (state.path as NSString).abbreviatingWithTildeInPath)
+                        .font(.system(size:12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
+                }.help(state.path)
+                Spacer(minLength:6)
+                #if LOCAL_DEMO
+                Text("仅模拟数据").font(.system(size:12)).foregroundStyle(Brand.accent)
+                #else
+                Button { model.selectInbox() } label: { Text("选择文件夹…").utilityButton() }
+                    .buttonStyle(.plain).fixedSize().foregroundStyle(Brand.accent)
+                #endif
+            }
+        }.padding(16).panelCard().disabled(state.locked)
+    }
+
+    private func metric(_ name:String, _ number:Int, _ emphasis:Bool=false) -> some View {
+        VStack(alignment:.leading,spacing:6) {
+            Text(name).font(.system(size:12)).foregroundStyle(Brand.muted)
+            Text("\(number)").font(.system(size:23,weight:.semibold,design:.rounded))
+                .foregroundStyle(emphasis ? Brand.accent : Brand.ink).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+
+    private var summary: some View {
+        let stats=state.counts
+        let filtered=(stats?.no_abstract ?? 0)+(stats?.excluded ?? 0)
+        let duplicate=(stats?.duplicate ?? 0)+(stats?.known ?? 0)
+        return VStack(alignment:.leading,spacing:13) {
+            HStack(spacing:12) {
+                metric("本次读取",stats?.total ?? 0)
+                metric("筛除 / 重复",filtered+duplicate)
+                metric("本次上传",stats?.sent ?? 0)
+                metric("本机待传",state.busy ? stats?.pending ?? state.pending : state.pending,true)
+            }
+            Brand.line.frame(height:1)
+            HStack(alignment:.center,spacing:8) {
+                if state.busy { ProgressView().controlSize(.small) }
+                else {
+                    Image(systemName: !state.issue.isEmpty || !state.warning.isEmpty ? "exclamationmark.triangle" : "info.circle")
+                        .foregroundStyle(!state.issue.isEmpty ? Signal.red.ink : !state.warning.isEmpty ? Signal.yellow.ink : Brand.accent)
+                }
+                Text(state.hint).font(.system(size:12.5)).foregroundStyle(state.issue.isEmpty ? Brand.muted : Signal.red.ink)
+                    .lineLimit(3).help(state.hint).fixedSize(horizontal:false, vertical:true)
+                Spacer(minLength:0)
+            }.frame(minHeight:22)
+            HStack {
+                Button {
+                    let folder = state.waiting?.folder ?? state.path
+                    NSWorkspace.shared.open(URL(fileURLWithPath:folder))
+                } label: { Label("打开文件夹",systemImage:"folder") }
+                    .buttonStyle(.link).disabled(state.path.isEmpty && state.waiting?.folder == nil)
+                #if LOCAL_DEMO
+                Button("模拟新增 100 篇") { model.dropDemoPapers() }.buttonStyle(.link).disabled(state.busy)
+                #endif
+                Spacer()
+                Button {
+                    model.inbox.askManual = true
+                } label: {
+                    Text(state.manual > 0 ? "手动上传尾块（\(state.manual) 篇）" : "手动上传尾块").utilityButton()
+                }.buttonStyle(.plain).foregroundStyle(Brand.accent).fixedSize()
+                    .disabled(state.busy || state.manual == 0 || state.scope.isEmpty)
+            }
+        }.padding(16).panelCard()
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            heading
+            options
+            VStack(alignment:.leading, spacing:5) {
+                Text("只读取本层 JSON 和 JSONL，按 ID 去重。满 300 篇自动上传，首块可建区。")
+                #if LOCAL_DEMO
+                Text("不足 300 篇另存为 JSON。演示只处理临时文件，退出后清理。")
+                #else
+                Text("不足 300 篇另存为 JSON。处理完的原件移到废纸篓，未写完的文件保留。")
+                #endif
+            }.font(.system(size:12.5)).foregroundStyle(Brand.muted).padding(.horizontal,2)
+            summary
+            HStack {
+                if state.watching && !state.busy {
+                    Text("下次检查 " + clock(state.next))
+                } else if let checked = state.checked {
+                    Text("上次检查 " + clock(checked))
+                } else { Text("首次启动立即检查") }
+                Spacer()
+                Text("关闭此面板后继续监控，退出应用后停止")
+            }.font(.system(size:12)).foregroundStyle(Brand.muted)
+            HStack(spacing:12) {
+                Button { model.beginImport(watch:false) } label: { Label("立即检查",systemImage:"arrow.clockwise") }
+                    .buttonStyle(ActionStyle(primary:false)).disabled(!state.ready)
+                Button {
+                    if state.locked { model.stopImport() }
+                    else { model.beginImport(watch:true) }
+                } label: {
+                    Label(state.stopping ? "正在停止" : state.watching ? "停止监控" : state.busy ? "停止检查" : "开始监控",
+                          systemImage:state.locked ? "stop.fill" : "play.fill")
+                }.buttonStyle(ActionStyle(primary:true))
+                    .disabled(state.stopping || (!state.ready && !state.locked) || (state.busy && state.session.isEmpty))
+            }
+        }.padding(20).frame(width:540).font(.system(size:13.5))
+        .foregroundStyle(Brand.ink).tint(Brand.accent).background(Brand.canvas)
+        .onChange(of:model.inbox.workspace) { _ in
+            if !model.inbox.locked {
+                model.inbox.counts = nil
+                model.inbox.notice = ""
+                model.inbox.warning = ""
+                if !model.inbox.scope.isEmpty { model.inbox.issue = "" }
+            }
+        }
+        .alert("手动上传尾块？",isPresented:$model.inbox.askManual) {
+            Button("取消",role:.cancel) {}
+            Button("确认上传") { model.runImport("flush") }
+        } message: {
+            Text("将本机等待的 \(state.manual) 篇发往「\(state.ws)」。这是一次手动操作，后续仍须满 300 篇才会自动上传。")
+        }
+    }
+}
+
 private struct Panel: View {
     @ObservedObject var model: Controller
+    #if LOCAL_DEMO
+    @State private var sending = false
+    @State private var receipt = "模拟标注，不消耗额度"
+    @State private var nextYear = 2027
+    private func sendSample(newWorkspace: Bool) {
+        guard !sending && model.connected else { return }
+        sending = true
+        let name = newWorkspace ? String(nextYear) : model.selected
+        let root = model.folder
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (data, problem) = callScript(in: root, args: ["scripts/demo_send.py",name])
+            DispatchQueue.main.async {
+                sending = false
+                if problem == nil, newWorkspace { nextYear += 1 }
+                receipt = problem ?? String(decoding:data,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
+                model.discover()
+            }
+        }
+    }
+    #endif
     private static let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
         .flatMap { NSImage(contentsOf: $0) }
 
@@ -1089,9 +1584,19 @@ private struct Panel: View {
                 ConnectionLabel(model: model)
             }
             Spacer(minLength: 8)
+            Button { model.openImport() } label: {
+                Label(model.inbox.buttonLabel, systemImage: model.inbox.watching ? "folder.badge.gearshape" : "folder.badge.plus").utilityButton()
+            }.fixedSize().buttonStyle(.plain)
+                .foregroundStyle(!model.inbox.issue.isEmpty ? Signal.red.ink : model.inbox.watching ? Signal.green.ink : Brand.accent)
+                .disabled(model.installing || model.configuring)
+                .help("选择 Mac 上的论文文件夹，监控新文件或手动上传尾块")
+            #if LOCAL_DEMO
+            Label("模拟数据",systemImage:"desktopcomputer").foregroundStyle(Brand.muted)
+            #else
             Button { model.openSetup() } label: {
                 Label("连接设置", systemImage: "slider.horizontal.3").utilityButton()
             }.fixedSize().buttonStyle(.plain).foregroundStyle(Brand.accent).disabled(model.installing)
+            #endif
         }.frame(height: 50).padding(.leading, -4)
     }
 
@@ -1228,9 +1733,9 @@ private struct Panel: View {
     private var settings: some View {
         VStack(spacing: 0) {
             VStack(spacing: 12) {
-                HStack(spacing: 10) {
-                    Text("本机任务").font(.system(size: 16, weight: .semibold))
-                    Spacer()
+                HStack(spacing: 7) {
+                    Text("本机任务").font(.system(size: 16, weight: .semibold)).fixedSize()
+                    Spacer(minLength: 0)
                     Toggle("异常", isOn: $model.errorsFirst)
                         .toggleStyle(.checkbox).font(.system(size: 13, weight: .medium))
                         .foregroundStyle(model.errorsFirst ? Brand.accent : Brand.muted)
@@ -1241,9 +1746,16 @@ private struct Panel: View {
                         .foregroundStyle(model.stopOnRefresh ? Brand.accent : Brand.muted)
                         .fixedSize().disabled(model.frozen)
                         .help(model.refreshHelp).accessibilityHint(model.refreshHelp)
-                    Spacer()
+                    Toggle("等待新数据", isOn: Binding(
+                        get: { model.mode != .fixed && model.follow },
+                        set: { model.follow = $0 }))
+                        .toggleStyle(.checkbox).font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(model.follow && model.mode != .fixed ? Brand.accent : Brand.muted)
+                        .fixedSize().disabled(model.frozen || model.mode == .fixed)
+                        .help(model.followHelp).accessibilityHint(model.followHelp)
+                    Spacer(minLength: 0)
                     HStack(spacing: 10) {
-                        Text("并行 Agent 数").font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.muted)
+                        Text("并行 Agent 数").font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.muted).fixedSize()
                         NumberBox(value: $model.workers, name: "并行 Agent 数",
                                   invalid: model.number(model.workers) == nil, locked: model.frozen)
                     }.help("每个 Agent 同时处理 1 块")
@@ -1263,9 +1775,13 @@ private struct Panel: View {
     private var actions: some View {
         HStack(spacing: 12) {
             if model.needsSetup {
+                #if LOCAL_DEMO
+                Button("重新连接本地演示") { model.discover() }.buttonStyle(ActionStyle(primary:true))
+                #else
                 Button { model.openSetup() } label: {
                     Label("连接服务器", systemImage: "link")
                 }.buttonStyle(ActionStyle(primary:true)).disabled(model.frozen)
+                #endif
             } else {
                 Button { model.act(start: true) } label: {
                     Label("开始标注", systemImage: "play.fill")
@@ -1309,12 +1825,22 @@ private struct Panel: View {
             progressCard
             settings.padding(.top, 14)
             actions.padding(.top, 15)
+            #if LOCAL_DEMO
+            HStack(spacing: 10) {
+                Button("给 \(model.selected) 追加 300 篇") { sendSample(newWorkspace:false) }
+                Button("新建 \(String(nextYear)) 工作区") { sendSample(newWorkspace:true) }
+                Spacer(minLength:0)
+                Text(sending ? "上传中…" : receipt).lineLimit(1).help(receipt).foregroundStyle(Brand.muted)
+            }.font(.system(size:12.5)).frame(height:26).disabled(sending || !model.connected).padding(.top,10)
+            #else
             updateBar.padding(.top, 10)
+            #endif
         }
         .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 12)
         .frame(width: Brand.size.width, height: Brand.size.height)
         .foregroundStyle(Brand.ink).tint(Brand.accent).background(Brand.canvas)
         .sheet(isPresented:$model.showSetup) { ConnectionSheet(model: model) }
+        .sheet(isPresented:$model.showImport) { ImportSheet(model: model) }
         .alert(item: $model.updateDialog) { dialog in
             if let plan = dialog.plan {
                 return Alert(title:Text(dialog.title), message:Text(dialog.text),
@@ -1343,6 +1869,11 @@ private struct Panel: View {
     private var quitConfirmed = false
     private func allowQuit() -> Bool {
         guard let model = controller else { return true }
+        if model.inbox.busy {
+            model.stopImport()
+            model.showImport = true
+            return false
+        }
         if model.installing || model.busy || model.configuring { return false }
         guard model.active && !quitConfirmed else { return true }
         let alert = NSAlert()
@@ -1378,7 +1909,16 @@ private struct Panel: View {
         edit.submenu = editing
         bar.addItem(edit)
         NSApp.mainMenu = bar
-        #if DEBUG
+        #if LOCAL_DEMO
+        guard let port = ProcessInfo.processInfo.environment["AI4S_DEMO_PORT"], UInt16(port) != nil else {
+            NSApp.terminate(nil)
+            return
+        }
+        let defaults = UserDefaults(suiteName:"ai4s.demo." + UUID().uuidString)!
+        defaults.set(false,forKey:"autoInstall")
+        let model = Controller(URL(fileURLWithPath:FileManager.default.currentDirectoryPath),defaults:defaults)
+        model.follow = true
+        #elseif DEBUG
         let model = Controller(URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
                                defaults: UserDefaults(suiteName: "ai4s.preview." + UUID().uuidString)!, load: false)
         #else
@@ -1396,7 +1936,9 @@ private struct Panel: View {
         let panel = Panel(model: model)
         #if DEBUG
         let setupOnly = ProcessInfo.processInfo.environment["PANEL_PREVIEW"]?.contains("setup") == true
-        let host = NSHostingView(rootView:setupOnly ? AnyView(ConnectionSheet(model: model)) : AnyView(panel))
+        let importOnly = ProcessInfo.processInfo.environment["PANEL_PREVIEW"]?.contains("import") == true
+        let host = NSHostingView(rootView:setupOnly ? AnyView(ConnectionSheet(model: model)) :
+            (importOnly ? AnyView(ImportSheet(model:model)) : AnyView(panel)))
         #else
         let host = NSHostingView(rootView:panel)
         #endif
@@ -1446,6 +1988,14 @@ private struct Panel: View {
             precondition(model.arguments(start:false) == ["stop"])
             model.errorsFirst = dest.contains("priority") || dest.contains("errorsrun")
             model.stopOnRefresh = dest.contains("refresh")
+            model.follow = dest.contains("follow")
+            if dest.contains("listening") {
+                model.follow = true
+                model.active = true
+                model.phase = .listening
+                model.message = model.mode == .current ? "每 20 秒检查 2026 工作区，收到新块后自动领取。" :
+                    "每 20 秒检查新工作区和追加块，收到后自动领取。"
+            }
             if dest.contains("run") || dest.contains("stop") || dest.contains("wait") {
                 model.active = true
                 model.phase = .running
@@ -1530,7 +2080,22 @@ private struct Panel: View {
                 model.pendingUpdate = UpdatePlan(current:"2.2.2",latest:"2.2.3",ticket:"demo",notes:"",app:true)
             }
             window.appearance = NSAppearance(named: dest.contains("dark") ? .darkAqua : .aqua)
-            if setupOnly { window.setContentSize(host.fittingSize) }
+            if importOnly {
+                model.inbox.scope = "preview"
+                model.inbox.workspace = "2026"
+                if !dest.contains("empty") {
+                    model.inbox.path = "/Users/demo/Documents/论文收件箱"
+                    model.inbox.watching = true
+                    model.inbox.next = Date(timeIntervalSince1970:1800000000)
+                    model.inbox.queues["2026"] = WaitingPapers(pending:200,manual:200,unconfirmed:false,ticket:"demo",folder:nil)
+                    model.inbox.counts = ImportCounts(total:500, sent:300)
+                    model.inbox.notice = "2026 已追加 1 块，共确认 300 篇。"
+                }
+                if dest.contains("failure") {
+                    model.inbox.issue = "未取得回执，原块已保留。请检查网络和设备连接。"
+                }
+            }
+            if setupOnly || importOnly { window.setContentSize(host.fittingSize) }
             host.layoutSubtreeIfNeeded()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!

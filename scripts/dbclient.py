@@ -8,7 +8,7 @@ import time
 from urllib.parse import quote
 import uuid
 
-from common import CONFIG, dump, identity, manifest, require, sha, workspace
+from common import CONFIG, SIZE, dump, identity, manifest, require, sha, workspace
 
 from tunnel import PORT, SETTINGS, PrivateAPI, TunnelRejected, open_tunnel, profile, sockets
 RECOVERY_SECONDS = 300
@@ -59,13 +59,14 @@ def device_entry(assigned):
     return entry
 
 
-def additional(assigned, timeout=6, *, optional=False):
+def additional(assigned, timeout=6, *, optional=False, heads=None):
     """Return only server-confirmed additions. Never update the on-disk device file."""
     entry = device_entry(assigned)
     if entry is None:
         return {}
     try:
-        data = query("/v1/access", token=entry["token"], timeout=timeout)
+        path = "/v1/access" if heads is None else "/v1/access?updates=1"
+        data = query(path, token=entry["token"], timeout=timeout)
     except NetworkError:
         # A discovery outage must not block a still-working original queue.
         # Every read or write to that queue still requires its own authorization.
@@ -77,6 +78,11 @@ def additional(assigned, timeout=6, *, optional=False):
     require(isinstance(data, dict) and data.get("device") == entry["device"]
             and isinstance(data.get("workspaces"), list), "服务端设备授权信息不一致。")
     names = [workspace(w) for w in data["workspaces"]]
+    if heads is not None:
+        updates = data.get("heads", {})
+        require(isinstance(updates, dict) and all(type(n) is int and n > 0 for n in updates.values()),
+                "工作区新增块信息无效")
+        heads.update((workspace(w), n) for w,n in updates.items())
     return {name: entry for name in names if name not in assigned}
 
 
@@ -96,6 +102,8 @@ def query(path, data=None, token=None, binary=False, timeout=15, connection=None
     headers = {"Content-Type": "application/json"}
     if path.endswith(("/claim", "/snapshot")):
         headers["X-AI4S-Subbatches"] = "1"
+    if path.endswith("/snapshot"):
+        headers["X-AI4S-Append"] = "1"
     if token:
         headers["Authorization"] = "Bearer " + token
     try:
@@ -105,7 +113,7 @@ def query(path, data=None, token=None, binary=False, timeout=15, connection=None
         raw = resp.read()
         if resp.status >= 500 or resp.status in (408, 429):
             raise NetworkError("标注服务暂不可用")
-        if resp.status == 404 and path == "/v1/access":
+        if resp.status == 404 and path.split("?")[0] == "/v1/access":
             return None
         if resp.status == 409:
             # Losing one claim must not abort other devices or other active slots.
@@ -131,21 +139,31 @@ def query(path, data=None, token=None, binary=False, timeout=15, connection=None
         conn.close()
 
 
+def progress_counts(blocks, at, state_key="state"):
+    """Project the selected snapshot and dashboard rows with the same expiry rule."""
+    counts = dict(blocks=len(blocks), count=0, completed=0, done=0, errors=0, running=0,
+                  size=0 if blocks else CONFIG["batch_size"])
+    for block in blocks:
+        state, n = block[state_key], block["count"]
+        if state == "running" and (block.get("until") or 0) <= at:
+            state = "error" if (block.get("failures") or 0) >= 2 else "pending"
+        counts["size"] = max(counts["size"], n)
+        counts["count"] += n
+        if state == "done":
+            counts["done"] += 1
+            counts["completed"] += n
+        elif state == "error":
+            counts["errors"] += 1
+        elif state == "running":
+            counts["running"] += 1
+    return counts
+
+
 def listing(timeout=6):
     result = []
     data = query("/api/progress", timeout=timeout)
     for w in data["workspaces"]:
-        blocks = w["blocks"] or []
-        # Match the website without sweeping leases or trusting the Mac clock.
-        for x in blocks:
-            if x["state"] == "running" and (x.get("until") or 0) <= data["at"]:
-                x["state"] = "error" if (x.get("failures") or 0) >= 2 else "pending"
-        done = [x for x in blocks if x["state"] == "done"]
-        item = dict(name=w["name"], blocks=len(blocks), count=sum(x["count"] for x in blocks),
-                    size=max((x["count"] for x in blocks), default=CONFIG["batch_size"]),
-                    completed=sum(x["count"] for x in done), done=len(done),
-                    errors=sum(x["state"] == "error" for x in blocks),
-                    running=sum(x["state"] == "running" for x in blocks))
+        item = dict(name=w["name"], **progress_counts(w["blocks"] or [], data["at"]))
         if not w["enabled"]:
             item["issue"] = "工作区未开放领取"
         result.append(item)
@@ -154,6 +172,26 @@ def listing(timeout=6):
 
 def ticket(t):
     return dict(batch=t["batch"], claim=t["claim"])
+
+
+def extend_manifest(m, additions, tasks):
+    """Keep the original manifest as the version anchor. Only accept a contiguous suffix."""
+    require(isinstance(additions, list), "新增块清单无效")
+    blocks = m["batches"]
+    m["_base_blocks"] = len(blocks)
+    for item in additions:
+        number = f"{len(blocks)+1:03d}"
+        require(isinstance(item, dict) and set(item)=={"batch","count","bytes","first","sha256"}
+                and item["batch"] == number and type(item["first"]) is int and item["first"] == m["count"]+1
+                and type(item["count"]) is int and 1 <= item["count"] <= SIZE
+                and type(item["bytes"]) is int and 1 <= item["bytes"] <= 4*1024**2
+                and isinstance(item["sha256"], str) and re.fullmatch("[a-f0-9]{64}", item["sha256"]),
+                "新增块顺序或元数据无效")
+        blocks[number] = dict(first=item["first"], stride=1, count=item["count"],
+                              bytes=item["bytes"], sha256=item["sha256"])
+        m["count"] += item["count"]
+    require(tasks.keys() == blocks.keys() and all(tasks[b]["count"] == meta["count"]
+            for b,meta in blocks.items()), "任务和工作区清单不一致")
 
 
 class Database:
@@ -167,6 +205,7 @@ class Database:
         self.token = entry["token"]
         self.path = "/v1/" + quote(name, safe="") + "/"
         self.m = None
+        self.max_batch = None
         self.on_wait = None
         self.cancel_wait = None
         self.on_outage = None
@@ -235,9 +274,14 @@ class Database:
                                                      timeout=min(timeout, remaining), connection=self.connection))
         require(self.device == data["device"], "服务端设备代号不一致")
         m = manifest(self.name, base64.b64decode(data["manifest"], validate=True))
+        if "additions" in data:
+            extend_manifest(m, data["additions"], data["tasks"])
         if self.m is not None:
-            require(m["_digest"] == self.m["_digest"], "工作区输入有变化")
+            require(m["_digest"] == self.m["_digest"] and all(
+                m["batches"].get(b) == info for b,info in self.m["batches"].items()),
+                "工作区已有输入有变化")
         self.m = m
+        self.max_batch = len(m["batches"]) if "additions" in data else None
         self.version = identity(m)
         return data
 
@@ -251,6 +295,8 @@ class Database:
             return []
         payload = dict(identity=self.version, count=min(n, 64), request_id=uuid.uuid4().hex,
                        replacement=replacement)
+        if self.max_batch is not None:
+            payload["max_batch"] = self.max_batch
         if error_claims is not None:
             payload.update(errors_only=True, eligible=error_claims)
         sent = False

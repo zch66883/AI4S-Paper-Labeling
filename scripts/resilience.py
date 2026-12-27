@@ -131,6 +131,11 @@ def stage(local, service, report):
     require(not path.exists() and not path.is_symlink(), "待提交记录已存在")
     data = dict(workspace=service.name, identity=service.version, device=service.device,
                 credential=sha(service.token.encode()), report=report)
+    # Appended blocks have a stable base identity plus their own immutable digest.
+    m = getattr(service, "m", None) or {}
+    batch = report["ticket"]["batch"]
+    if "_base_blocks" in m and int(batch) > m["_base_blocks"]:
+        data["input_sha256"] = m["batches"][batch]["sha256"]
     raw = dump(dict(data=data, digest=sha(dump(data))))
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="wb", prefix=".staging-", delete=False) as file:
         try:
@@ -242,6 +247,9 @@ def replay(data, service, snapshot):
     require(data["identity"] == service.version or prior, "待提交记录与当前设备或规则不匹配。")
     report = data["report"]
     ticket = report["ticket"]
+    if "input_sha256" in data:
+        meta = service.m["batches"].get(ticket["batch"])
+        require(meta and meta["sha256"] == data["input_sha256"], "待提交记录对应的新增块已变化。")
     current = snapshot["tasks"].get(ticket["batch"], {})
     if current.get("device") != service.device or current.get("claim") != ticket["claim"]:
         return "stale"

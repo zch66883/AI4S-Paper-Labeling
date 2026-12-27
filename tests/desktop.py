@@ -82,6 +82,17 @@ scenario = r'''
         precondition(model.canStart && model.taskFeedback.detail.contains("5 块") && model.arguments(start:true)!.suffix(2)==["--blocks","5"])
         precondition(!model.arguments(start:true)!.contains("--errors-first"))
         precondition(!model.stopOnRefresh && !model.arguments(start:true)!.contains("--stop-on-refresh"))
+        model.follow = true
+        precondition(!model.arguments(start:true)!.contains("--follow"))
+        for selection in [ClaimMode.continuous, .current, .timed] {
+            model.mode = selection
+            model.deadline = Date().addingTimeInterval(7200)
+            precondition(model.arguments(start:true)!.contains("--follow"))
+            precondition(model.taskFeedback.detail.contains(selection == .current ? "只等当前工作区" : "所有已授权工作区"))
+            if selection == .timed { precondition(model.taskFeedback.detail.contains("到点停领")) }
+        }
+        model.follow = false
+        model.mode = .fixed
         model.errorsFirst = true
         model.refresh()
         precondition(!model.active && !model.busy && model.errorsFirst && model.taskFeedback.detail.contains("先处理异常块"))
@@ -242,6 +253,7 @@ scenario = r'''
             ("model_wait",Phase.cooldown,"模型服务"),
             ("delivering",Phase.delivering,"补交"),
             ("probe",Phase.probe,"第 2 次"),
+            ("listening",Phase.listening,"每 20 秒"),
             ("revisit",Phase.revisit,"自动接续")] {
             var temporary = fakeState
             temporary["phase"] = phase
